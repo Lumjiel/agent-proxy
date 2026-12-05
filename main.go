@@ -297,13 +297,29 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Gitee may answer a missing path with a directory-listing array (HTTP 200)
+	// instead of a 404 object. Treat any array response as "file not found".
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "read upstream body failed: "+err.Error())
+		return
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		s.cfg.audit(fp, platform, "GET", filePath, http.StatusNotFound, "gitee-array-missing-path")
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "file not found", "path": filePath,
+		})
+		return
+	}
+
 	var info struct {
 		SHA      string `json:"sha"`
 		Size     int    `json:"size"`
 		Content  string `json:"content"`
 		Encoding string `json:"encoding"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+	if err := json.Unmarshal(trimmed, &info); err != nil {
 		writeErr(w, http.StatusBadGateway, "bad upstream response: "+err.Error())
 		return
 	}
@@ -542,10 +558,20 @@ func (s *server) getFileSHA(ctx context.Context, platform, owner, repo, filePath
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return "", resp.StatusCode, fmt.Errorf("get sha failed (%d): %s", resp.StatusCode, string(b))
 	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", resp.StatusCode, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		// Gitee quirk: missing path can come back as a directory array with
+		// HTTP 200. Treat it the same as a 404 so /commit creates the file.
+		return "", 404, nil
+	}
 	var info struct {
 		SHA string `json:"sha"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+	if err := json.Unmarshal(trimmed, &info); err != nil {
 		return "", resp.StatusCode, err
 	}
 	return info.SHA, resp.StatusCode, nil
@@ -613,10 +639,11 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		payload["content"] = encoded
 		payload["branch"] = req.Branch
 		if sha == "" {
+			// Gitee creates files via POST .../contents/{path} (path in URL),
+			// unlike GitHub's POST .../contents with path in the body.
 			method = http.MethodPost
-			target = fmt.Sprintf("%s/repos/%s/%s/contents",
-				base, url.PathEscape(req.Owner), url.PathEscape(req.Repo))
-			payload["path"] = req.Path
+			target = fmt.Sprintf("%s/repos/%s/%s/contents/%s",
+				base, url.PathEscape(req.Owner), url.PathEscape(req.Repo), escapeAPIPath(req.Path))
 		} else {
 			method = http.MethodPut
 			target = fmt.Sprintf("%s/repos/%s/%s/contents/%s",
