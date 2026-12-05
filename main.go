@@ -27,6 +27,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -42,9 +43,11 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -90,6 +93,15 @@ type config struct {
 	EventsFile          *os.File
 	Events              []map[string]interface{} // ring buffer, newest last
 	EventsNextID        int64
+
+	// Write-path sha cache (issue #15) + local rate limiting (issue #16)
+	SHA       *shaCache
+	Limiters  map[string]*tokenBucket
+	BatchTime time.Duration
+	BatchCnc  int
+
+	// Runtime metrics (issue #18)
+	Metrics *metricsReg
 }
 
 func envOr(key, fallback string) string {
@@ -133,17 +145,16 @@ func loadConfig() (*config, error) {
 		TokenCache:  make(map[string]tokenScope),
 		HTTPClient: &http.Client{
 			Timeout: time.Duration(timeoutSec) * time.Second,
-			// Issue #12: default Transport keeps only 2 idle conns per host,
-			// so any real concurrency pays TCP+TLS handshake (~90ms) per
-			// request. Pool the connections.
-			Transport: &http.Transport{
+			// timingRT adds upstream-time accounting (#18) and local rate
+			// limiting (#16) on top of the pooled transport (#12).
+			Transport: timingRT{base: &http.Transport{
 				MaxIdleConns:          200,
 				MaxIdleConnsPerHost:   32,
 				MaxConnsPerHost:       64,
 				IdleConnTimeout:       90 * time.Second,
 				TLSHandshakeTimeout:   5 * time.Second,
 				ResponseHeaderTimeout: 20 * time.Second,
-			},
+			}},
 		},
 	}
 	if err := c.reloadTokens(); err != nil {
@@ -161,6 +172,19 @@ func loadConfig() (*config, error) {
 	c.EventsLog = eventsPath
 	c.EventsFile = ef
 	c.loadEventsFile()
+
+	c.SHA = newSHACache(2000, 5*time.Minute)
+	c.Limiters = buildLimiters()
+	loadConfigLimiters = c.Limiters
+	c.BatchTime = 15 * time.Second
+	c.BatchCnc = 8
+	if v := os.Getenv("BATCH_CONCURRENCY"); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 && n <= 32 {
+			c.BatchCnc = n
+		}
+	}
+	c.Metrics = newMetricsReg()
 
 	return c, nil
 }
@@ -344,6 +368,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	if platform == "" {
 		platform = "gitee"
 	}
+	markPlatform(r.Context(), platform)
 	owner := q.Get("owner")
 	repo := q.Get("repo")
 	filePath := q.Get("path")
@@ -669,6 +694,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
 	}
+	markPlatform(r.Context(), req.Platform)
 	if req.Platform == "gitee" {
 		req.Path, req.Params = rewriteGiteeIssuePath(req.Path, req.Params)
 	}
@@ -862,11 +888,45 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	markPlatform(r.Context(), req.Platform)
 	status, body := s.doCommit(r.Context(), rid, fp, req)
 	s.cfg.audit(rid, fp, req.Platform, "COMMIT", req.Path, status, "")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
+}
+
+// lookupSHA resolves a file's sha for write operations using the cache
+// (issue #15). A cached "" means file-not-exists (create path). Use
+// expectedSHA to bypass the cache entirely and let upstream arbitrate.
+func (s *server) lookupSHA(ctx context.Context, platform, owner, repo, filePath, branch, token, expectedSHA string) (string, error) {
+	if expectedSHA != "" {
+		return expectedSHA, nil
+	}
+	key := shaKey(platform, owner, repo, branch, filePath)
+	if sha, ok := s.cfg.SHA.get(key); ok {
+		return sha, nil
+	}
+	sha, _, err := s.getFileSHA(ctx, platform, owner, repo, filePath, branch, token)
+	if err != nil {
+		return "", err
+	}
+	s.cfg.SHA.put(key, sha)
+	return sha, nil
+}
+
+// cacheNewSHA stores the post-commit blob sha from a Contents API response so
+// the next write to this file skips the GET. Best-effort: unparsable bodies
+// just leave the cache empty (next write does one GET).
+func (s *server) cacheNewSHA(platform, owner, repo, branch, path string, upstreamBody []byte) {
+	var info struct {
+		Content struct {
+			SHA string `json:"sha"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(upstreamBody, &info) == nil && info.Content.SHA != "" {
+		s.cfg.SHA.put(shaKey(platform, owner, repo, branch, path), info.Content.SHA)
+	}
 }
 
 // doCommit runs the create/update flow and returns (httpStatus, responseBody).
@@ -879,7 +939,7 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 		return http.StatusBadRequest, mustJSON(map[string]string{"error": err.Error(), "request_id": rid})
 	}
 
-	sha, _, err := s.getFileSHA(ctx, req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token)
+	sha, err := s.lookupSHA(ctx, req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token, req.ExpectedSha)
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
 		return http.StatusBadGateway, mustJSON(map[string]string{
@@ -887,14 +947,7 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 			"hint": "upstream unreachable while reading current sha; retry later",
 		})
 	}
-	if req.ExpectedSha != "" && sha != "" && req.ExpectedSha != sha {
-		return http.StatusConflict, mustJSON(map[string]string{
-			"error":       "sha conflict: file changed since you read it",
-			"request_id":  rid,
-			"current_sha": sha,
-			"hint":        "re-read the file, merge your change, retry with the new current_sha",
-		})
-	}
+	cacheKey := shaKey(req.Platform, req.Owner, req.Repo, req.Branch, req.Path)
 
 	encoded := base64.StdEncoding.EncodeToString([]byte(req.Content))
 	var method, target string
@@ -954,6 +1007,24 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	if resp.StatusCode/100 == 2 {
+		// Success: refresh the cache with the post-commit blob sha so the
+		// next write to this file skips the GET (issue #15).
+		s.cacheNewSHA(req.Platform, req.Owner, req.Repo, req.Branch, req.Path, data)
+	} else if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusUnprocessableEntity {
+		// Stale sha (or a rejected update): drop the cached entry either way.
+		s.cfg.SHA.invalidate(cacheKey)
+		if resp.StatusCode == http.StatusUnprocessableEntity &&
+			strings.Contains(string(data), "sha") {
+			return http.StatusConflict, mustJSON(map[string]interface{}{
+				"error":           "sha conflict: file changed since you read it",
+				"upstream_status": resp.StatusCode,
+				"reason":          json.RawMessage(mustJSON(string(data))),
+				"request_id":      rid,
+				"hint":            "re-read the file, merge your change, retry; do NOT blind-retry with the old sha",
+			})
+		}
+	}
 	return resp.StatusCode, data
 }
 
@@ -993,6 +1064,7 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	if req.Platform == "" {
 		req.Platform = "github"
 	}
+	markPlatform(r.Context(), req.Platform)
 	if req.Branch == "" {
 		req.Branch = "main"
 	}
@@ -1013,50 +1085,19 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	unlock := lockPath(fmt.Sprintf("%s|%s|%s|%s|%s", req.Platform, req.Owner, req.Repo, req.Branch, req.Path))
 	defer unlock()
 
-	// Read current content (missing file = empty string, then the commit
-	// inside doCommit creates it).
+	// Read current content in ONE upstream call (fetchFile returns sha +
+	// decoded content; the old flow paid two GETs). Missing file = empty
+	// string, then the commit inside doCommit creates it.
 	content := ""
-	sha, status, err := s.getFileSHA(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token)
-	if err != nil {
-		safe := sanitizeUpstreamErr(err)
-		writeErrID(w, rid, http.StatusBadGateway, safe)
-		return
-	}
-	if sha != "" && status != 404 {
-		base, _, _ := s.endpoint(req.Platform)
-		u := fmt.Sprintf("%s/repos/%s/%s/contents/%s", base,
-			url.PathEscape(req.Owner), url.PathEscape(req.Repo), escapeAPIPath(req.Path))
-		parsed, _ := url.Parse(u)
-		pq := parsed.Query()
-		if req.Platform == "gitee" {
-			pq.Set("access_token", token)
-		}
-		pq.Set("ref", req.Branch)
-		parsed.RawQuery = pq.Encode()
-		greq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
-		greq.Header.Set("User-Agent", "agent-proxy/1.0")
-		if req.Platform == "github" {
-			greq.Header.Set("Authorization", "Bearer "+token)
-			greq.Header.Set("Accept", "application/vnd.github+json")
-		}
-		gresp, err := s.cfg.HTTPClient.Do(greq)
-		if err != nil {
-			writeErrID(w, rid, http.StatusBadGateway, sanitizeUpstreamErr(err))
+	sha := ""
+	if fsha, _, plain, status, ferr := s.fetchFile(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token); ferr != nil {
+		if status != http.StatusNotFound {
+			writeErrID(w, rid, http.StatusBadGateway, ferr.Error())
 			return
 		}
-		defer gresp.Body.Close()
-		if gresp.StatusCode/100 == 2 {
-			var info struct {
-				Content  string `json:"content"`
-				Encoding string `json:"encoding"`
-			}
-			if err := json.NewDecoder(gresp.Body).Decode(&info); err == nil && info.Encoding == "base64" {
-				if decoded, derr := base64.StdEncoding.DecodeString(
-					strings.NewReplacer("\n", "", "\r", "").Replace(info.Content)); derr == nil {
-					content = string(decoded)
-				}
-			}
-		}
+	} else {
+		content, sha = plain, fsha
+		s.cfg.SHA.put(shaKey(req.Platform, req.Owner, req.Repo, req.Branch, req.Path), sha)
 	}
 
 	newContent := content
@@ -1191,6 +1232,7 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 	if req.Platform == "" {
 		req.Platform = "github"
 	}
+	markPlatform(r.Context(), req.Platform)
 	if req.Ref == "" {
 		req.Ref = "main"
 	}
@@ -1209,8 +1251,9 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	const batchConcurrency = 8
-	sem := make(chan struct{}, batchConcurrency)
+	sem := make(chan struct{}, s.cfg.BatchCnc)
+	batchCtx, cancelBatch := context.WithTimeout(r.Context(), s.cfg.BatchTime)
+	defer cancelBatch()
 	type itemResult struct {
 		Path    string `json:"path"`
 		Status  int    `json:"status"`
@@ -1227,7 +1270,7 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		go func(i int, p string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			sha, size, plain, status, err := s.fetchFile(r.Context(), req.Platform, req.Owner, req.Repo, p, req.Ref, token)
+			sha, size, plain, status, err := s.fetchFile(batchCtx, req.Platform, req.Owner, req.Repo, p, req.Ref, token)
 			res := itemResult{Path: p, Status: status}
 			if err != nil {
 				res.Error = err.Error()
@@ -1258,12 +1301,351 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		"results":    results,
 		"request_id": rid,
 	}
+	if batchCtx.Err() == context.DeadlineExceeded {
+		out["timeout"] = true
+		out["hint"] = "batch window elapsed: completed items above are real, failed items may be retried"
+	}
 	status := http.StatusOK
 	if req.Strict && failed > 0 {
 		status = http.StatusFailedDependency // 424: all-or-nothing contract violated
 	}
 	s.cfg.audit(rid, fp, req.Platform, "POST", "/batch-read", status, fmt.Sprintf("paths=%d failed=%d %dms", len(results), failed, elapsed))
 	writeJSON(w, status, out)
+}
+
+// apiJSON is the shared upstream JSON call for composite endpoints
+// (/batch-commit's multi-step flows): auth header/query handled per platform.
+func (s *server) apiJSON(ctx context.Context, platform, method, apiPath string, q url.Values, payload interface{}, token string) (int, []byte, error) {
+	base, _, _ := s.endpoint(platform)
+	parsed, err := url.Parse(base + apiPath)
+	if err != nil {
+		return 0, nil, err
+	}
+	if q == nil {
+		q = url.Values{}
+	}
+	if platform == "gitee" {
+		q.Set("access_token", token)
+	}
+	parsed.RawQuery = q.Encode()
+	var bodyReader io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, parsed.String(), bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("User-Agent", "agent-proxy/1.0")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if platform == "github" {
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/vnd.github+json")
+	}
+	resp, err := s.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return 0, nil, errors.New(sanitizeUpstreamErr(err))
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	return resp.StatusCode, data, nil
+}
+
+// handleBatchCommit writes many files in one logical operation (issue #14).
+// GitHub uses the Git Data API: one atomic commit — N concurrent blob
+// creations, one tree, one commit, one ref update (force:false, so a racing
+// writer makes the WHOLE batch conflict with 409, never overwrite).
+// Gitee has no equivalent API; it degrades to concurrent per-file writes with
+// atomic:false and committed/failed lists.
+func (s *server) handleBatchCommit(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	w.Header().Set("X-Request-Id", rid)
+	fp, scope, ok := s.authenticate(r)
+	if !ok {
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if scope != scopeRW {
+		s.cfg.audit(rid, fp, "-", "POST", r.URL.Path, 403, "scope-denied")
+		writeScopeErr(w, rid, scope, "token scope is read-only: /batch-commit needs an rw token")
+		return
+	}
+	var req batchCommitRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody)).Decode(&req); err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if req.Platform == "" {
+		req.Platform = "github"
+	}
+	if req.Branch == "" {
+		req.Branch = "main"
+	}
+	if req.Message == "" {
+		req.Message = "batch commit via agent-proxy"
+	}
+	if req.Owner == "" || req.Repo == "" || len(req.Files) == 0 {
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo and files[] are required")
+		return
+	}
+	if len(req.Files) > 20 {
+		writeErrID(w, rid, http.StatusBadRequest, "files[] capped at 20 per batch")
+		return
+	}
+	_, token, err := s.endpoint(req.Platform)
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
+		return
+	}
+	markPlatform(r.Context(), req.Platform)
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.BatchTime)
+	defer cancel()
+	start := time.Now()
+
+	var status int
+	var out map[string]interface{}
+	if req.Platform == "github" {
+		status, out = s.batchCommitGitHub(ctx, rid, req, token)
+	} else {
+		status, out = s.batchCommitGitee(ctx, rid, req, token)
+	}
+	out["platform"] = req.Platform
+	out["branch"] = req.Branch
+	out["total_ms"] = time.Since(start).Milliseconds()
+	out["request_id"] = rid
+	if ctx.Err() == context.DeadlineExceeded {
+		out["timeout"] = true
+		out["hint"] = "batch window elapsed; completed items above are real, failed items may be retried"
+	}
+	s.cfg.audit(rid, fp, req.Platform, "POST", "/batch-commit", status, fmt.Sprintf("files=%d %dms", len(req.Files), time.Since(start).Milliseconds()))
+	writeJSON(w, status, out)
+}
+
+func (s *server) batchCommitGitHub(ctx context.Context, rid string, req batchCommitRequest, token string) (int, map[string]interface{}) {
+	fails := func(status int, msg string, detail string) (int, map[string]interface{}) {
+		m := map[string]interface{}{"error": msg, "request_id": rid, "atomic": true}
+		if detail != "" {
+			m["reason"] = detail
+		}
+		return status, m
+	}
+
+	// 1. branch → head commit sha + base tree sha in ONE call
+	st, data, err := s.apiJSON(ctx, "github", http.MethodGet,
+		"/repos/"+url.PathEscape(req.Owner)+"/"+url.PathEscape(req.Repo)+"/branches/"+url.PathEscape(req.Branch),
+		nil, nil, token)
+	if err != nil {
+		return fails(http.StatusBadGateway, "upstream error reading branch", err.Error())
+	}
+	if st != http.StatusOK {
+		return fails(st, "branch not readable", string(data))
+	}
+	var ref struct {
+		Commit struct {
+			Sha    string `json:"sha"`
+			Commit struct {
+				Tree struct {
+					Sha string `json:"sha"`
+				} `json:"tree"`
+			} `json:"commit"`
+		} `json:"commit"`
+	}
+	json.Unmarshal(data, &ref)
+	baseTreeSha := ref.Commit.Commit.Tree.Sha
+	headSha := ref.Commit.Sha
+
+	// 3. concurrent blob creation
+	type blobOut struct {
+		sha  string
+		errS string
+	}
+	blobs := make([]blobOut, len(req.Files))
+	sem := make(chan struct{}, s.cfg.BatchCnc)
+	var wg sync.WaitGroup
+	for i, f := range req.Files {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, path, content string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			st, data, err := s.apiJSON(ctx, "github", http.MethodPost,
+				"/repos/"+url.PathEscape(req.Owner)+"/"+url.PathEscape(req.Repo)+"/git/blobs",
+				nil, map[string]string{"content": base64.StdEncoding.EncodeToString([]byte(content)), "encoding": "base64"}, token)
+			var out struct {
+				Sha  string `json:"sha"`
+				ErrS string `json:"-"`
+			}
+			_ = json.Unmarshal(data, &out)
+			if err != nil {
+				blobs[i] = blobOut{errS: err.Error()}
+			} else if st/100 != 2 {
+				blobs[i] = blobOut{errS: fmt.Sprintf("blob %s -> %d %.120s", path, st, string(data))}
+			} else {
+				blobs[i] = blobOut{sha: out.Sha}
+			}
+		}(i, f.Path, f.Content)
+	}
+	wg.Wait()
+	entries := make([]map[string]interface{}, 0, len(req.Files))
+	for i, b := range blobs {
+		if b.errS != "" {
+			return fails(http.StatusBadGateway, "blob creation failed for "+req.Files[i].Path, b.errS)
+		}
+		s.cfg.SHA.put(shaKey("github", req.Owner, req.Repo, req.Branch, req.Files[i].Path), b.sha)
+		entries = append(entries, map[string]interface{}{"path": req.Files[i].Path, "sha": b.sha, "status": 201})
+	}
+
+	// 4. tree
+	treeArr := make([]map[string]string, 0, len(req.Files))
+	for i, f := range req.Files {
+		treeArr = append(treeArr, map[string]string{
+			"path": f.Path, "mode": "100644", "type": "blob", "sha": blobs[i].sha,
+		})
+	}
+	st, data, err = s.apiJSON(ctx, "github", http.MethodPost,
+		"/repos/"+url.PathEscape(req.Owner)+"/"+url.PathEscape(req.Repo)+"/git/trees",
+		nil, map[string]interface{}{"base_tree": baseTreeSha, "tree": treeArr}, token)
+	if err != nil || st/100 != 2 {
+		return fails(http.StatusBadGateway, "tree creation failed", string(data))
+	}
+	var treeOut struct {
+		Sha string `json:"sha"`
+	}
+	json.Unmarshal(data, &treeOut)
+
+	// 5. commit
+	st, data, err = s.apiJSON(ctx, "github", http.MethodPost,
+		"/repos/"+url.PathEscape(req.Owner)+"/"+url.PathEscape(req.Repo)+"/git/commits",
+		nil, map[string]interface{}{"message": req.Message, "tree": treeOut.Sha, "parents": []string{headSha}}, token)
+	if err != nil || st/100 != 2 {
+		return fails(http.StatusBadGateway, "commit creation failed", string(data))
+	}
+	var commitOut struct {
+		Sha string `json:"sha"`
+	}
+	json.Unmarshal(data, &commitOut)
+
+	// 6. ref update (force:false — a racing writer makes the whole batch fail)
+	st, data, err = s.apiJSON(ctx, "github", http.MethodPatch,
+		"/repos/"+url.PathEscape(req.Owner)+"/"+url.PathEscape(req.Repo)+"/git/refs/heads/"+url.PathEscape(req.Branch),
+		nil, map[string]interface{}{"sha": commitOut.Sha, "force": false}, token)
+	if err != nil {
+		return fails(http.StatusBadGateway, "ref update transport error (commit "+commitOut.Sha[:min(len(commitOut.Sha), 10)]+" exists but branch not moved)", err.Error())
+	}
+	if st == http.StatusConflict || st == http.StatusUnprocessableEntity {
+		return http.StatusConflict, map[string]interface{}{
+			"error":           "branch moved during batch: another writer advanced the ref; nothing was merged (atomic, never overwrite)",
+			"upstream_status": st,
+			"reason":          string(data),
+			"commit_created":  commitOut.Sha,
+			"request_id":      rid,
+			"hint":            "re-run the batch on the current branch head",
+		}
+	}
+	if st/100 != 2 {
+		return fails(st, "ref update failed", string(data))
+	}
+
+	return http.StatusOK, map[string]interface{}{
+		"atomic": true, "commit": commitOut.Sha, "parent": headSha,
+		"files": entries, "count": len(entries),
+	}
+}
+
+func (s *server) batchCommitGitee(ctx context.Context, rid string, req batchCommitRequest, token string) (int, map[string]interface{}) {
+
+	// Prefetch current shas (cache-backed) so creates/updates take the right
+	// branch; a per-file expected sha overrides.
+	shas := make([]string, len(req.Files))
+	preErrs := make([]string, len(req.Files))
+	sem := make(chan struct{}, s.cfg.BatchCnc)
+	var wg sync.WaitGroup
+	for i, f := range req.Files {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, path string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sha, err := s.lookupSHA(ctx, "gitee", req.Owner, req.Repo, path, req.Branch, token, req.ExpectedShas[path])
+			if err != nil {
+				preErrs[i] = err.Error()
+			}
+			shas[i] = sha
+		}(i, f.Path)
+	}
+	wg.Wait()
+
+	committed := []map[string]interface{}{}
+	failed := []map[string]interface{}{}
+	for i, f := range req.Files {
+		if preErrs[i] != "" {
+			failed = append(failed, map[string]interface{}{"path": f.Path, "stage": "prefetch", "error": preErrs[i]})
+			continue
+		}
+		encoded := base64.StdEncoding.EncodeToString([]byte(f.Content))
+		payload := map[string]interface{}{
+			"access_token": token, "message": req.Message, "content": encoded, "branch": req.Branch,
+		}
+		method := http.MethodPost // create (gitee: path in URL)
+		if shas[i] != "" {
+			method = http.MethodPut
+			payload["sha"] = shas[i]
+		}
+		apiPath := fmt.Sprintf("/repos/%s/%s/contents/%s",
+			url.PathEscape(req.Owner), url.PathEscape(req.Repo), escapeAPIPath(f.Path))
+		st, data, err := s.apiJSON(ctx, "gitee", method, apiPath, nil, payload, token)
+		if err != nil {
+			failed = append(failed, map[string]interface{}{"path": f.Path, "stage": "write", "error": err.Error()})
+			s.cfg.SHA.invalidate(shaKey("gitee", req.Owner, req.Repo, req.Branch, f.Path))
+			continue
+		}
+		if st/100 != 2 {
+			failed = append(failed, map[string]interface{}{"path": f.Path, "stage": "write", "status": st, "error": string(data)})
+			s.cfg.SHA.invalidate(shaKey("gitee", req.Owner, req.Repo, req.Branch, f.Path))
+			continue
+		}
+		var out struct {
+			Content struct {
+				SHA string `json:"sha"`
+			} `json:"content"`
+		}
+		json.Unmarshal(data, &out)
+		if out.Content.SHA != "" {
+			s.cfg.SHA.put(shaKey("gitee", req.Owner, req.Repo, req.Branch, f.Path), out.Content.SHA)
+		}
+		committed = append(committed, map[string]interface{}{"path": f.Path, "sha": out.Content.SHA, "status": st})
+	}
+
+	status := http.StatusOK
+	if len(failed) > 0 && len(committed) == 0 {
+		status = http.StatusBadGateway
+	}
+	return status, map[string]interface{}{
+		"atomic": false, "committed": committed, "failed": failed,
+		"count": len(req.Files), "committed_count": len(committed), "failed_count": len(failed),
+	}
+}
+
+// batchCommitRequest is the shared payload shape for /batch-commit.
+type batchCommitRequest struct {
+	Platform string `json:"platform"`
+	Owner    string `json:"owner"`
+	Repo     string `json:"repo"`
+	Branch   string `json:"branch"`
+	Message  string `json:"message"`
+	Files    []struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	} `json:"files"`
+	ExpectedShas map[string]string `json:"expected_shas"`
 }
 
 // handleManifest describes every capability so agents can discover them
@@ -1367,6 +1749,27 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 				"concurrency":   "8 parallel upstream fetches",
 				"read_scope_ok": "ro tokens allowed (read-only)",
 			},
+			"POST /batch-commit": map[string]interface{}{
+				"body": map[string]string{
+					"platform":      "github|gitee (default github)",
+					"owner":         "string, required",
+					"repo":          "string, required",
+					"branch":        "default main",
+					"message":       "commit message",
+					"files":         "array of {path, content}, required, cap 20",
+					"expected_shas": "optional map {path: sha}; github-batch instead relies on ref compare-and-swap",
+				},
+				"github":  "Git Data API: blobs (concurrent) + tree + commit + ref update with force:false — ATOMIC, one commit; a racing writer makes the whole batch 409, never overwrite",
+				"gitee":   "no tree/commit API: degrades to concurrent per-file writes with atomic:false; response carries committed[] and failed[] lists, no rollback",
+				"timeout": "15s batch window; timeout:true on elapsed",
+			},
+			"GET /metrics": map[string]interface{}{
+				"params": map[string]string{
+					"window": "1m|5m|1h (default 5m)",
+					"format": "json (default) | prometheus",
+				},
+				"note": "per endpoint|platform: count/errors/429s, p50/p95/max total_ms, upstream_p50_ms and upstream_share (proxy-vs-upstream split); ro tokens OK; no tokens or file content recorded",
+			},
 			"POST /hooks/{platform}": map[string]interface{}{
 				"note":    "webhook receiver for github|gitee — called by the platform, NOT by agents; proxy token NOT required",
 				"auth":    "github: X-Hub-Signature-256 (HMAC-SHA256 of raw body with GITHUB_WEBHOOK_SECRET); gitee: X-Gitee-Token (password) or X-Gitee-Signature",
@@ -1386,6 +1789,9 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"body":            fmt.Sprintf("%d MB", s.cfg.MaxBody/(1024*1024)),
 			"path":            "no '/'-segment equal to '..' (percent-encoded %2e%2e decoded first); no scheme; upstream host is fixed per platform",
 			"upstream_errors": "status preserved + X-Request-Id header + request_id + sanitized reason in body",
+			"rate_limit":      "local token buckets: github core 1.4/s burst 10, github search 0.4/s burst 5, gitee 10/s burst 20 (env RATE_LIMIT_*=\"rate:burst\" or \"off\"); exceeding returns 429 + retry_after_ms",
+			"sha_cache":       "write-path LRU 2000 entries TTL 5min; external push (webhook) clears the repo prefix; any 409/422 invalidates the entry; expected_sha bypasses the cache entirely",
+			"batch":           "batch windows 15s (timeout:true + completed items on elapsed); concurrency BATCH_CONCURRENCY default 8",
 		},
 	})
 }
@@ -1411,6 +1817,7 @@ func (s *server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusBadRequest, "platform must be github or gitee")
 		return
 	}
+	markPlatform(r.Context(), platform)
 	owner, repo := q.Get("owner"), q.Get("repo")
 	since := q.Get("since")
 	branch := q.Get("branch")
@@ -1507,6 +1914,7 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if platform == "" {
 		platform = "github"
 	}
+	markPlatform(r.Context(), platform)
 	owner, repo, query := qp.Get("owner"), qp.Get("repo"), qp.Get("q")
 	prefix := qp.Get("path_prefix")
 	branch := qp.Get("branch")
@@ -1677,6 +2085,487 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// ---------- sha cache for the write path (issue #15) ----------
+
+// shaCache memoizes blob shas so consecutive writes to the same file skip the
+// GET /contents round trip. A cached sha of "" means "file does not exist"
+// (create path) — also a valid cache hit. External changes are handled by:
+// TTL, 409/422 responses invalidating the entry, and webhook push events
+// clearing the whole repo prefix.
+type shaEntry struct {
+	key string
+	sha string
+	exp time.Time
+}
+
+type shaCache struct {
+	mu    sync.Mutex
+	cap   int
+	ttl   time.Duration
+	m     map[string]*list.Element
+	order *list.List
+}
+
+func newSHACache(capacity int, ttl time.Duration) *shaCache {
+	return &shaCache{cap: capacity, ttl: ttl, m: make(map[string]*list.Element), order: list.New()}
+}
+
+func shaKey(platform, owner, repo, branch, path string) string {
+	return strings.Join([]string{platform, owner, repo, branch, path}, "|")
+}
+
+func repoKeyPrefix(platform, owner, repo string) string {
+	return strings.Join([]string{platform, owner, repo, ""}, "|")
+}
+
+func (c *shaCache) get(key string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.m[key]
+	if !ok {
+		return "", false
+	}
+	e := el.Value.(*shaEntry)
+	if time.Now().After(e.exp) {
+		c.order.Remove(el)
+		delete(c.m, key)
+		return "", false
+	}
+	c.order.MoveToFront(el)
+	return e.sha, true
+}
+
+func (c *shaCache) put(key, sha string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, exists := c.m[key]; exists {
+		c.order.MoveToFront(el)
+		el.Value.(*shaEntry).sha = sha
+		el.Value.(*shaEntry).exp = time.Now().Add(c.ttl)
+		return
+	}
+	if c.order.Len() >= c.cap {
+		if back := c.order.Back(); back != nil {
+			c.order.Remove(back)
+			delete(c.m, back.Value.(*shaEntry).key)
+		}
+	}
+	el := c.order.PushFront(&shaEntry{key: key, sha: sha, exp: time.Now().Add(c.ttl)})
+	c.m[key] = el
+}
+
+func (c *shaCache) invalidate(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.m[key]; ok {
+		c.order.Remove(el)
+		delete(c.m, key)
+	}
+}
+
+func (c *shaCache) invalidatePrefix(prefix string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, el := range c.m {
+		if strings.HasPrefix(k, prefix) {
+			c.order.Remove(el)
+			delete(c.m, k)
+		}
+	}
+}
+
+// ---------- local rate limiting (issue #16, zero-dependency token bucket) ----------
+
+type tokenBucket struct {
+	mu     sync.Mutex
+	rate   float64 // tokens per second
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newTokenBucket(rate, burst float64) *tokenBucket {
+	return &tokenBucket{rate: rate, burst: burst, tokens: burst, last: time.Now()}
+}
+
+// wait blocks until a token is available or ctx expires. Returns the
+// remaining wait time when ctx expires first (for a synthetic 429).
+func (b *tokenBucket) wait(ctx context.Context) (time.Duration, bool) {
+	for {
+		b.mu.Lock()
+		now := time.Now()
+		b.tokens = min64(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
+		b.last = now
+		if b.tokens >= 1 {
+			b.tokens--
+			b.mu.Unlock()
+			return 0, true
+		}
+		need := time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
+		b.mu.Unlock()
+		deadline, hasDeadline := ctx.Deadline()
+		if hasDeadline && time.Until(deadline) <= need {
+			return need, false
+		}
+		select {
+		case <-time.After(need):
+		case <-ctx.Done():
+			return need, false
+		}
+	}
+}
+
+func min64(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// buildLimiters creates per-platform/per-class buckets from env
+// ("rate:burst" strings; "off" disables). Defaults follow issue #16.
+func buildLimiters() map[string]*tokenBucket {
+	m := map[string]*tokenBucket{}
+	parse := func(key, def string, rate, burst float64) {
+		v := strings.TrimSpace(os.Getenv(key))
+		if v == "off" {
+			return
+		}
+		if v != "" {
+			var r, b float64
+			if _, err := fmt.Sscanf(v, "%f:%f", &r, &b); err == nil && r > 0 && b >= 1 {
+				rate, burst = r, b
+			}
+		}
+		m[key] = newTokenBucket(rate, burst)
+	}
+	parse("RATE_LIMIT_GITHUB_CORE", "", 1.4, 25)
+	parse("RATE_LIMIT_GITHUB_SEARCH", "", 0.4, 5)
+	parse("RATE_LIMIT_GITEE", "", 10, 20)
+	return m
+}
+
+// ---------- per-request upstream timing (issue #18) ----------
+
+type timingKey struct{}
+
+type reqTiming struct {
+	start        time.Time
+	upstreamNS   int64
+	platformOnce sync.Once
+	platform     string
+}
+
+func (t *reqTiming) addUpstream(d time.Duration) {
+	atomic.AddInt64(&t.upstreamNS, int64(d))
+}
+
+func (t *reqTiming) setPlatform(p string) {
+	if p == "" {
+		return
+	}
+	t.platformOnce.Do(func() { t.platform = p })
+}
+
+func markPlatform(ctx context.Context, platform string) {
+	if t, ok := ctx.Value(timingKey{}).(*reqTiming); ok {
+		t.setPlatform(platform)
+	}
+}
+
+// timingRT wraps upstream transport: accumulates upstream time into the
+// request's reqTiming and enforces local rate limits (issue #16/#18).
+type timingRT struct {
+	base http.RoundTripper
+}
+
+func (rt timingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Rate limit by host + path class.
+	var bucket *tokenBucket
+	host := req.URL.Host
+	class := "core"
+	if strings.Contains(req.URL.Path, "/search") {
+		class = "search"
+	}
+	var envKey string
+	if strings.Contains(host, "api.github.com") {
+		if class == "search" {
+			envKey = "RATE_LIMIT_GITHUB_SEARCH"
+		} else {
+			envKey = "RATE_LIMIT_GITHUB_CORE"
+		}
+	} else if strings.Contains(host, "gitee.com") {
+		envKey = "RATE_LIMIT_GITEE"
+	}
+	if envKey != "" {
+		bucket = loadConfigLimiters[envKey]
+	}
+	if bucket != nil {
+		need, ok := bucket.wait(req.Context())
+		if !ok {
+			body, _ := json.Marshal(map[string]interface{}{
+				"error":          "local rate limit: too many upstream calls (slow down; batch endpoints amortize this)",
+				"retry_after_ms": need.Milliseconds(),
+			})
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(body)),
+				Request:    req,
+			}, nil
+		}
+	}
+	start := time.Now()
+	resp, err := rt.base.RoundTrip(req)
+	if t, ok := req.Context().Value(timingKey{}).(*reqTiming); ok {
+		t.addUpstream(time.Since(start))
+	}
+	return resp, err
+}
+
+// loadConfigLimiters is set by loadConfig so timingRT can reach the buckets.
+var loadConfigLimiters map[string]*tokenBucket
+
+// ---------- runtime metrics (issue #18) ----------
+
+type metricSample struct {
+	ts       int64 // unix ms
+	totalMS  int64
+	upstream int64 // upstream time included in totalMS
+	isErr    bool
+}
+
+type metricBucket struct {
+	samples []metricSample // ring: oldest first, capped
+	head    int
+	count   int
+	errors  int
+	limited int // 429 responses seen
+}
+
+func (b *metricBucket) add(s metricSample) {
+	if b.count < cap(b.samples) {
+		b.samples = append(b.samples, s)
+		b.count++
+		return
+	}
+	b.samples[b.head] = s
+	b.head = (b.head + 1) % cap(b.samples)
+}
+
+func (b *metricBucket) window(windowMS int64) []metricSample {
+	out := make([]metricSample, 0, b.count)
+	now := time.Now().UnixMilli()
+	for i := 0; i < b.count; i++ {
+		s := b.samples[(b.head+i)%cap(b.samples)]
+		if now-s.ts <= windowMS {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+type metricsReg struct {
+	mu          sync.Mutex
+	buckets     map[string]*metricBucket
+	inFlight    int64
+	inFlightMax int64
+}
+
+func newMetricsReg() *metricsReg {
+	return &metricsReg{buckets: make(map[string]*metricBucket)}
+}
+
+const metricRingCap = 1024
+
+func (m *metricsReg) record(key string, s metricSample, limited bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.buckets[key]
+	if !ok {
+		b = &metricBucket{samples: make([]metricSample, 0, metricRingCap)}
+		m.buckets[key] = b
+	}
+	b.add(s)
+	if s.isErr {
+		b.errors++
+	}
+	if limited {
+		b.limited++
+	}
+}
+
+// metricsMiddleware wraps every request: times it, captures status, buckets
+// by "endpoint|platform". Platform is filled in by handlers via markPlatform.
+func (s *server) metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		t := &reqTiming{start: start}
+		r = r.WithContext(context.WithValue(r.Context(), timingKey{}, t))
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		inFlight := atomic.AddInt64(&s.cfg.Metrics.inFlight, 1)
+		for {
+			max := atomic.LoadInt64(&s.cfg.Metrics.inFlightMax)
+			if inFlight <= max || atomic.CompareAndSwapInt64(&s.cfg.Metrics.inFlightMax, max, inFlight) {
+				break
+			}
+		}
+		next.ServeHTTP(rec, r)
+		atomic.AddInt64(&s.cfg.Metrics.inFlight, -1)
+
+		if r.URL.Path == "/metrics" || r.URL.Path == "/health" {
+			return // meta endpoints: don't measure ourselves
+		}
+		platform := t.platform
+		if platform == "" {
+			platform = r.URL.Query().Get("platform")
+			if platform == "" {
+				platform = "-"
+			}
+		}
+		totalMS := time.Since(start).Milliseconds()
+		s.cfg.Metrics.record(r.URL.Path+"|"+platform, metricSample{
+			ts: start.UnixMilli(), totalMS: totalMS,
+			upstream: time.Duration(t.upstreamNS).Milliseconds(),
+			isErr:    rec.status >= 400,
+		}, rec.status == http.StatusTooManyRequests)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// handleMetrics exposes per-endpoint latency/error breakdown with the
+// proxy-vs-upstream split (issue #18). Any valid token may read.
+func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	w.Header().Set("X-Request-Id", rid)
+	fp, _, ok := s.authenticate(r)
+	if !ok {
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	window := 5 * time.Minute
+	switch r.URL.Query().Get("window") {
+	case "1m":
+		window = time.Minute
+	case "5m":
+		window = 5 * time.Minute
+	case "1h":
+		window = time.Hour
+	}
+
+	s.cfg.Metrics.mu.Lock()
+	type view struct {
+		Count         int     `json:"count"`
+		Errors        int     `json:"errors"`
+		Limited       int     `json:"limited_429"`
+		P50MS         float64 `json:"p50_ms"`
+		P95MS         float64 `json:"p95_ms"`
+		MaxMS         int64   `json:"max_ms"`
+		UpstreamP50MS float64 `json:"upstream_p50_ms"`
+		UpstreamShare float64 `json:"upstream_share"`
+	}
+	out := map[string]*view{}
+	windowMS := window.Milliseconds()
+	for key, b := range s.cfg.Metrics.buckets {
+		samples := b.window(windowMS)
+		if len(samples) == 0 {
+			continue
+		}
+		totals := make([]int64, len(samples))
+		ups := make([]int64, len(samples))
+		var sumUp int64
+		for i, smp := range samples {
+			totals[i] = smp.totalMS
+			ups[i] = smp.upstream
+			sumUp += smp.upstream
+		}
+		sort.Slice(totals, func(i, j int) bool { return totals[i] < totals[j] })
+		sort.Slice(ups, func(i, j int) bool { return ups[i] < ups[j] })
+		pct := func(arr []int64, p float64) float64 {
+			if len(arr) == 0 {
+				return 0
+			}
+			idx := int(p * float64(len(arr)-1))
+			return float64(arr[idx])
+		}
+		var sumTotal int64
+		for _, v := range totals {
+			sumTotal += v
+		}
+		var maxMS int64
+		for _, v := range totals {
+			if v > maxMS {
+				maxMS = v
+			}
+		}
+		share := 0.0
+		if sumTotal > 0 {
+			share = float64(sumUp) / float64(sumTotal)
+		}
+		out[key] = &view{
+			Count: len(samples), Errors: countErr(samples), Limited: b.limited,
+			P50MS: pct(totals, 0.5), P95MS: pct(totals, 0.95), MaxMS: maxMS,
+			UpstreamP50MS: pct(ups, 0.5), UpstreamShare: share,
+		}
+	}
+	inFlight := atomic.LoadInt64(&s.cfg.Metrics.inFlight)
+	inFlightMax := atomic.LoadInt64(&s.cfg.Metrics.inFlightMax)
+	s.cfg.Metrics.mu.Unlock()
+
+	if r.URL.Query().Get("format") == "prometheus" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		var sb strings.Builder
+		for key, v := range out {
+			id := strings.NewReplacer("/", "_", "|", "_", ".", "_").Replace(strings.Trim(key, "|"))
+			fmt.Fprintf(&sb, "agentproxy_count{bucket=%q} %d\n", id, v.Count)
+			fmt.Fprintf(&sb, "agentproxy_errors{bucket=%q} %d\n", id, v.Errors)
+			fmt.Fprintf(&sb, "agentproxy_limited_total{bucket=%q} %d\n", id, v.Limited)
+			fmt.Fprintf(&sb, "agentproxy_p50_ms{bucket=%q} %g\n", id, v.P50MS)
+			fmt.Fprintf(&sb, "agentproxy_p95_ms{bucket=%q} %g\n", id, v.P95MS)
+			fmt.Fprintf(&sb, "agentproxy_max_ms{bucket=%q} %d\n", id, v.MaxMS)
+			fmt.Fprintf(&sb, "agentproxy_upstream_p50_ms{bucket=%q} %g\n", id, v.UpstreamP50MS)
+		}
+		fmt.Fprintf(&sb, "agentproxy_in_flight %d\nagentproxy_in_flight_max %d\n", inFlight, inFlightMax)
+		_, _ = w.Write([]byte(sb.String()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"window":         window.String(),
+		"buckets":        out,
+		"in_flight":      inFlight,
+		"in_flight_max":  inFlightMax,
+		"sha_cache_size": func() int { s.cfg.SHA.mu.Lock(); defer s.cfg.SHA.mu.Unlock(); return s.cfg.SHA.order.Len() }(),
+		"note":           "upstream_ms is the SUM across concurrent upstream calls: upstream_share > 100% means the request fanned out in parallel (batch endpoints)",
+		"request_id":     rid,
+	})
+}
+
+func countErr(samples []metricSample) int {
+	n := 0
+	for _, s := range samples {
+		if s.isErr {
+			n++
+		}
+	}
+	return n
+}
+
 // ---------- webhook receiver + event cursor (issue #11) ----------
 
 func verifyHMACSignature(sig, secret string, body []byte) bool {
@@ -1759,6 +2648,14 @@ func (s *server) handleHook(w http.ResponseWriter, r *http.Request) {
 		sha, _ = payload["sha"].(string)
 	}
 	action, _ := payload["action"].(string)
+
+	// Issue #15: an external push means cached shas for this repo may be
+	// stale — drop the whole repo prefix immediately.
+	if repo != "" {
+		if parts := strings.SplitN(repo, "/", 2); len(parts) == 2 {
+			s.cfg.SHA.invalidatePrefix(repoKeyPrefix(platform, parts[0], parts[1]))
+		}
+	}
 
 	ev := map[string]interface{}{
 		"ts":       time.Now().UTC().Format(time.RFC3339),
@@ -1876,15 +2773,17 @@ func main() {
 	mux.HandleFunc("/changes", s.handleChanges)
 	mux.HandleFunc("/search", s.handleSearch)
 	mux.HandleFunc("/batch-read", s.handleBatchRead)
+	mux.HandleFunc("/batch-commit", s.handleBatchCommit)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/hooks/", s.handleHook)
 	mux.HandleFunc("/events", s.handleEvents)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /batch-read /commit /append /proxy /changes /search /events /hooks/{platform}")
+		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /batch-read /commit /batch-commit /append /proxy /changes /search /events /metrics /hooks/{platform}")
 	})
 
 	// Issue #19: version the API. Additive-only policy — new endpoints get
 	// new paths, existing params grow optional fields only.
-	handler := apiVersionHeader(mux)
+	handler := apiVersionHeader(s.metricsMiddleware(mux))
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
