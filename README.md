@@ -42,12 +42,24 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | `POST /proxy` | 通用转发：GitHub/Gitee 任意 method + path + params + body | 全能力覆盖：Issues、PR、Actions、Releases、Webhooks、GraphQL 都走这 |
 | `GET /health` | 健康检查（不暴露任何密钥信息） | 监控用 |
 
+## 代码结构
+
+零第三方依赖，按职责分文件（同 `package main`）：
+
+| 文件 | 职责 |
+|---|---|
+| `main.go` | 入口、路由、中间件接线 |
+| `config.go` / `auth.go` | 配置与令牌、认证与响应辅助 |
+| `upstream.go` / `commit.go` | 上游调用、sha 缓存写路径 |
+| `handlers_*.go` | content（read/commit/append）、proxy、batch、repo（changes/search）、meta（health/manifest/events） |
+| `cache.go` / `ratelimit.go` / `metrics.go` / `webhook.go` | sha 缓存、令牌桶限流、运行时指标、webhook 接收 |
+
 ## 快速开始
 
 ### 1. 编译
 
 ```bash
-go build -o agent-proxy main.go
+go build -o agent-proxy .
 ```
 
 ### 2. 签发代理 token 并生成哈希

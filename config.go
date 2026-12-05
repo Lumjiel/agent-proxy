@@ -1,0 +1,261 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultGitHubBase = "https://api.github.com"
+	defaultGiteeBase  = "https://gitee.com/api/v5"
+	defaultListen     = ":8080"
+	defaultAudit      = "./audit.log"
+	defaultMaxMB      = 10
+	defaultTimeoutSec = 30
+)
+
+type tokenScope string
+
+type config struct {
+	GitHubToken  string
+	GiteeToken   string
+	GitHubBase   string
+	GiteeBase    string
+	ListenAddr   string
+	AuditLog     string
+	MaxBody      int64
+	Timeout      time.Duration
+	TokenFile    string
+	TokenHashes  string
+	AuditMu      sync.Mutex
+	AuditFile    *os.File
+	TokenCache   map[string]tokenScope
+	TokenCacheMu sync.RWMutex
+	HTTPClient   *http.Client
+
+	// Webhook receiver state (issue #11)
+	GitHubWebhookSecret string
+	GiteeWebhookSecret  string
+	EventsLog           string
+	EventsMu            sync.Mutex
+	EventsFile          *os.File
+	Events              []map[string]interface{} // ring buffer, newest last
+	EventsNextID        int64
+
+	// Write-path sha cache (issue #15) + local rate limiting (issue #16)
+	SHA       *shaCache
+	Limiters  map[string]*tokenBucket
+	BatchTime time.Duration
+	BatchCnc  int
+
+	// Runtime metrics (issue #18)
+	Metrics *metricsReg
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func loadConfig() (*config, error) {
+	maxMB := defaultMaxMB
+	if v := os.Getenv("MAX_BODY_MB"); v != "" {
+		if n, err := fmt.Sscanf(v, "%d", &maxMB); err != nil || n != 1 || maxMB <= 0 {
+			return nil, fmt.Errorf("invalid MAX_BODY_MB: %q", v)
+		}
+	}
+	timeoutSec := defaultTimeoutSec
+	if v := os.Getenv("UPSTREAM_TIMEOUT_SEC"); v != "" {
+		if n, err := fmt.Sscanf(v, "%d", &timeoutSec); err != nil || n != 1 || timeoutSec <= 0 {
+			return nil, fmt.Errorf("invalid UPSTREAM_TIMEOUT_SEC: %q", v)
+		}
+	}
+
+	af, err := os.OpenFile(envOr("AUDIT_LOG", defaultAudit), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open audit log: %w", err)
+	}
+
+	c := &config{
+		GitHubToken: strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
+		GiteeToken:  strings.TrimSpace(os.Getenv("GITEE_TOKEN")),
+		GitHubBase:  strings.TrimRight(envOr("GITHUB_API_BASE", defaultGitHubBase), "/"),
+		GiteeBase:   strings.TrimRight(envOr("GITEE_API_BASE", defaultGiteeBase), "/"),
+		ListenAddr:  envOr("LISTEN_ADDR", defaultListen),
+		AuditLog:    envOr("AUDIT_LOG", defaultAudit),
+		MaxBody:     int64(maxMB) * 1024 * 1024,
+		Timeout:     time.Duration(timeoutSec) * time.Second,
+		TokenFile:   strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
+		TokenHashes: strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
+		AuditFile:   af,
+		TokenCache:  make(map[string]tokenScope),
+		HTTPClient: &http.Client{
+			Timeout: time.Duration(timeoutSec) * time.Second,
+			// timingRT adds upstream-time accounting (#18) and local rate
+			// limiting (#16) on top of the pooled transport (#12).
+			Transport: timingRT{base: &http.Transport{
+				MaxIdleConns:          200,
+				MaxIdleConnsPerHost:   32,
+				MaxConnsPerHost:       64,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   5 * time.Second,
+				ResponseHeaderTimeout: 20 * time.Second,
+			}},
+		},
+	}
+	if err := c.reloadTokens(); err != nil {
+		return nil, err
+	}
+
+	// Webhook secrets: only from env, never logged or returned.
+	c.GitHubWebhookSecret = strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET"))
+	c.GiteeWebhookSecret = strings.TrimSpace(os.Getenv("GITEE_WEBHOOK_SECRET"))
+	eventsPath := envOr("EVENTS_LOG", "./events.log")
+	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open events log: %w", err)
+	}
+	c.EventsLog = eventsPath
+	c.EventsFile = ef
+	c.loadEventsFile()
+
+	c.SHA = newSHACache(2000, 5*time.Minute)
+	c.Limiters = buildLimiters()
+	loadConfigLimiters = c.Limiters
+	c.BatchTime = 15 * time.Second
+	c.BatchCnc = 8
+	if v := os.Getenv("BATCH_CONCURRENCY"); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 && n <= 32 {
+			c.BatchCnc = n
+		}
+	}
+	c.Metrics = newMetricsReg()
+
+	return c, nil
+}
+
+// loadEventsFile replays the append-only events log so the in-memory cursor
+// survives restarts. Personal scale: keep the newest 2000.
+func (c *config) loadEventsFile() {
+	data, err := os.ReadFile(c.EventsLog)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev map[string]interface{}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		c.Events = append(c.Events, ev)
+		if n, ok := ev["id"].(float64); ok && int64(n) >= c.EventsNextID {
+			c.EventsNextID = int64(n) + 1
+		}
+	}
+	if len(c.Events) > 2000 {
+		c.Events = c.Events[len(c.Events)-2000:]
+	}
+}
+
+func hashToken(t string) string {
+	sum := sha256.Sum256([]byte(t))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *config) reloadTokens() error {
+	// Token file line format: "<sha256-hex>" or "<sha256-hex>:ro" or "<sha256-hex>:rw".
+	// Bare hash (legacy) defaults to rw.
+	parse := func(line string) (string, tokenScope, bool) {
+		h := strings.ToLower(strings.TrimSpace(line))
+		if h == "" || strings.HasPrefix(h, "#") {
+			return "", "", false
+		}
+		scope := scopeRW
+		if i := strings.LastIndex(h, ":"); i == 64 {
+			suffix := strings.ToLower(strings.TrimSpace(h[i+1:]))
+			if suffix != "ro" && suffix != "rw" {
+				return "", "", false
+			}
+			scope = tokenScope(suffix)
+			h = h[:i]
+		}
+		if len(h) != 64 {
+			return "", "", false
+		}
+		return h, scope, true
+	}
+	set := make(map[string]tokenScope)
+	if c.TokenFile != "" {
+		data, err := os.ReadFile(c.TokenFile)
+		if err != nil {
+			return fmt.Errorf("read TOKEN_HASH_FILE: %w", err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			h, scope, ok := parse(line)
+			if ok {
+				set[h] = scope
+			} else if strings.TrimSpace(line) != "" {
+				return fmt.Errorf("invalid token hash line: %q", line)
+			}
+		}
+	} else if c.TokenHashes != "" {
+		for _, line := range strings.Split(c.TokenHashes, ",") {
+			h, scope, ok := parse(line)
+			if !ok {
+				return fmt.Errorf("invalid token hash: %q", line)
+			}
+			set[h] = scope
+		}
+	}
+	if len(set) == 0 {
+		return errors.New("no token hashes configured")
+	}
+	c.TokenCacheMu.Lock()
+	c.TokenCache = set
+	c.TokenCacheMu.Unlock()
+	return nil
+}
+
+func (c *config) tokenScopeOf(token string) (tokenScope, bool) {
+	h := hashToken(token)
+	c.TokenCacheMu.RLock()
+	scope, ok := c.TokenCache[h]
+	c.TokenCacheMu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	return scope, true
+}
+
+func (c *config) audit(rid, fp, platform, method, reqPath string, status int, note string) {
+	rec := map[string]interface{}{
+		"ts":       time.Now().UTC().Format(time.RFC3339),
+		"rid":      rid,
+		"token_fp": fp,
+		"platform": platform,
+		"method":   method,
+		"path":     reqPath,
+		"status":   status,
+	}
+	if note != "" {
+		rec["note"] = note
+	}
+	b, _ := json.Marshal(rec)
+	c.AuditMu.Lock()
+	_, _ = c.AuditFile.Write(append(b, '\n'))
+	c.AuditMu.Unlock()
+}

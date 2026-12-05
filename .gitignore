@@ -18,3 +18,4 @@ agent-proxy.exe
 .vscode/
 *.swp
 Thumbs.db
+agent-proxy-linux
