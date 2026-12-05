@@ -49,11 +49,12 @@ skills/
 |---|---|
 | `GET /read` | 读文件，返回明文（服务器解码 base64） |
 | `POST /commit` | 写文件（整文件覆盖），支持 `expected_sha` 乐观锁 |
-| `POST /append` | 追加文本到文件末尾，同路径串行化，适合日志类写入 |
+| `POST /append` | 追加文本到文件末尾，同路径串行化（并发下内容不丢但顺序不保证，响应带 `line_start`/`total_lines`） |
 | `POST /proxy` | 万能转发 GitHub/Gitee 任意 REST API |
 | `GET /manifest` | 全部端点、参数 schema、限制的自描述文档 |
-| `GET /changes` | 某仓库自某时间点以来的 commit 列表（增量感知） |
-| `GET /search` | 文件树路径过滤 + 可选内容 grep |
+| `GET /changes` | 某仓库自某时间点以来的 commit 列表（增量感知，GitHub/Gitee 都支持） |
+| `GET /search` | 文件树路径过滤 + 可选内容 grep（`content=1` 时 `count` = 内容命中数，`path_match_count` = 路径命中数） |
+| `GET /events` | 读取仓库 webhook 事件流（`?since=<游标id>&repo=<owner/repo>`），GitHub 平台已接入真实推送，不用再全量轮询 |
 
 ## 认证示例（/manifest 里也有）
 

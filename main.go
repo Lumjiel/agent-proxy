@@ -28,6 +28,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -40,7 +41,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +81,15 @@ type config struct {
 	TokenCache   map[string]tokenScope
 	TokenCacheMu sync.RWMutex
 	HTTPClient   *http.Client
+
+	// Webhook receiver state (issue #11)
+	GitHubWebhookSecret string
+	GiteeWebhookSecret  string
+	EventsLog           string
+	EventsMu            sync.Mutex
+	EventsFile          *os.File
+	Events              []map[string]interface{} // ring buffer, newest last
+	EventsNextID        int64
 }
 
 func envOr(key, fallback string) string {
@@ -126,7 +136,46 @@ func loadConfig() (*config, error) {
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
 	}
+
+	// Webhook secrets: only from env, never logged or returned.
+	c.GitHubWebhookSecret = strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET"))
+	c.GiteeWebhookSecret = strings.TrimSpace(os.Getenv("GITEE_WEBHOOK_SECRET"))
+	eventsPath := envOr("EVENTS_LOG", "./events.log")
+	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open events log: %w", err)
+	}
+	c.EventsLog = eventsPath
+	c.EventsFile = ef
+	c.loadEventsFile()
+
 	return c, nil
+}
+
+// loadEventsFile replays the append-only events log so the in-memory cursor
+// survives restarts. Personal scale: keep the newest 2000.
+func (c *config) loadEventsFile() {
+	data, err := os.ReadFile(c.EventsLog)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev map[string]interface{}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		c.Events = append(c.Events, ev)
+		if n, ok := ev["id"].(float64); ok && int64(n) >= c.EventsNextID {
+			c.EventsNextID = int64(n) + 1
+		}
+	}
+	if len(c.Events) > 2000 {
+		c.Events = c.Events[len(c.Events)-2000:]
+	}
 }
 
 func hashToken(t string) string {
@@ -280,12 +329,12 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 		branch = "main"
 	}
 	if owner == "" || repo == "" || filePath == "" {
-		writeErr(w, http.StatusBadRequest, "owner, repo and path are required")
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo and path are required")
 		return
 	}
 	base, token, err := s.endpoint(platform)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -293,7 +342,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 		base, url.PathEscape(owner), url.PathEscape(repo), escapeAPIPath(filePath))
 	parsed, err := url.Parse(u)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad path")
+		writeErrID(w, rid, http.StatusBadRequest, "bad path")
 		return
 	}
 	pq := parsed.Query()
@@ -305,7 +354,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErrID(w, rid, http.StatusInternalServerError, err.Error())
 		return
 	}
 	req.Header.Set("User-Agent", "agent-proxy/1.0")
@@ -318,21 +367,22 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
 		s.cfg.audit(rid, fp, platform, "GET", filePath, 502, safe)
-		writeErr(w, http.StatusBadGateway, safe)
+		writeErrID(w, rid, http.StatusBadGateway, safe)
 		return
 	}
 	defer resp.Body.Close()
 	s.cfg.audit(rid, fp, platform, "GET", filePath, resp.StatusCode, "read")
 
 	if resp.StatusCode == http.StatusNotFound {
+		w.Header().Set("X-Request-Id", rid)
 		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "file not found", "path": filePath,
+			"error": "file not found", "path": filePath, "request_id": rid,
 		})
 		return
 	}
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		writeErr(w, resp.StatusCode, fmt.Sprintf("read failed (%d): %s", resp.StatusCode, string(b)))
+		writeErrID(w, rid, resp.StatusCode, fmt.Sprintf("read failed (%d): %s", resp.StatusCode, string(b)))
 		return
 	}
 
@@ -346,8 +396,9 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		s.cfg.audit(rid, fp, platform, "GET", filePath, http.StatusNotFound, "gitee-array-missing-path")
+		w.Header().Set("X-Request-Id", rid)
 		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "file not found", "path": filePath,
+			"error": "file not found", "path": filePath, "request_id": rid,
 		})
 		return
 	}
@@ -359,7 +410,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 		Encoding string `json:"encoding"`
 	}
 	if err := json.Unmarshal(trimmed, &info); err != nil {
-		writeErr(w, http.StatusBadGateway, "bad upstream response: "+err.Error())
+		writeErrID(w, rid, http.StatusBadGateway, "bad upstream response: "+err.Error())
 		return
 	}
 
@@ -368,7 +419,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 		clean := strings.NewReplacer("\n", "", "\r", "").Replace(info.Content)
 		decoded, err := base64.StdEncoding.DecodeString(clean)
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, "content decode failed: "+err.Error())
+			writeErrID(w, rid, http.StatusBadGateway, "content decode failed: "+err.Error())
 			return
 		}
 		plain = string(decoded)
@@ -395,10 +446,44 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// writeErrID returns a structured error: message + request id so the caller
-// can correlate with audit logs without the operator grepping them.
+// writeErrID returns a structured error: message + request id, and the id is
+// mirrored into the X-Request-Id response header so callers can correlate
+// with audit logs without the operator grepping them (issue #6).
 func writeErrID(w http.ResponseWriter, rid string, status int, msg string) {
+	w.Header().Set("X-Request-Id", rid)
 	writeJSON(w, status, map[string]string{"error": msg, "request_id": rid})
+}
+
+// writeScopeErr is a 403 that names the token scope so a read-only token can
+// self-diagnose instead of guessing between auth vs permission failures.
+func writeScopeErr(w http.ResponseWriter, rid string, scope tokenScope, msg string) {
+	w.Header().Set("X-Request-Id", rid)
+	writeJSON(w, http.StatusForbidden, map[string]string{
+		"error": msg, "scope": string(scope), "request_id": rid,
+	})
+}
+
+// wrapUpstreamError keeps the upstream status code but guarantees the body
+// carries request_id + a sanitized reason (issue #6). Upstream JSON bodies
+// pass through with our fields injected; non-JSON bodies are wrapped.
+func wrapUpstreamError(w http.ResponseWriter, rid string, upstreamStatus int, raw []byte) {
+	w.Header().Set("X-Request-Id", rid)
+	w.Header().Set("Content-Type", "application/json")
+	var obj map[string]interface{}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &obj); err == nil && obj != nil {
+		obj["upstream_status"] = upstreamStatus
+		obj["request_id"] = rid
+		w.WriteHeader(upstreamStatus)
+		_ = json.NewEncoder(w).Encode(obj)
+		return
+	}
+	w.WriteHeader(upstreamStatus)
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"error":           "upstream returned an error",
+		"upstream_status": upstreamStatus,
+		"reason":          string(raw),
+		"request_id":      rid,
+	})
 }
 
 // ParamMap accepts numbers/booleans as well as strings in query params;
@@ -429,11 +514,19 @@ func (p *ParamMap) UnmarshalJSON(b []byte) error {
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	scopes := map[string]int{"ro": 0, "rw": 0}
+	s.cfg.TokenCacheMu.RLock()
+	for _, sc := range s.cfg.TokenCache {
+		scopes[string(sc)]++
+	}
+	s.cfg.TokenCacheMu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":            "ok",
 		"github_configured": s.cfg.GitHubToken != "",
 		"gitee_configured":  s.cfg.GiteeToken != "",
 		"token_count":       len(s.cfg.TokenCache),
+		"token_scopes":      scopes,
+		"hooks_ready":       s.cfg.GitHubWebhookSecret != "" || s.cfg.GiteeWebhookSecret != "",
 		"time":              time.Now().UTC().Format(time.RFC3339),
 	})
 }
@@ -463,12 +556,23 @@ func (s *server) endpoint(platform string) (string, string, error) {
 	}
 }
 
+// validProxyPath rejects only real path traversal: a segment that EQUALS ".."
+// after percent-decoding (issue #7). Git refs like "main...main",
+// "release/1.0..1.2" are legitimate and must pass.
 func validProxyPath(p string) bool {
 	if !strings.HasPrefix(p, "/") || strings.Contains(p, "://") {
 		return false
 	}
-	clean := path.Clean(p)
-	return !strings.Contains(clean, "..")
+	// Decode percent-escapes so "%2e%2e" cannot smuggle ".." past us.
+	if decoded, err := url.PathUnescape(p); err == nil {
+		p = decoded
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func escapeAPIPath(p string) string {
@@ -490,8 +594,39 @@ func sanitizeUpstreamErr(err error) string {
 	return "upstream request failed"
 }
 
+// giteeIssueRe matches repo-level single-issue paths. Gitee's single-issue
+// GET/PATCH/comments AND issue creation live at the OWNER level with repo as
+// a query param; GitHub-style paths 404 with "project or enterprise"
+// (issue #8). NOTE: Gitee issue numbers are alphanumeric (e.g. IL0PC0),
+// not numeric like GitHub's.
+var giteeIssueRe = regexp.MustCompile(`^/repos/([^/]+)/([^/]+)/issues(/([^/]+))?(/comments)?$`)
+
+// rewriteGiteeIssuePath maps /repos/{o}/{r}/issues[/{n}][/comments] to the
+// owner-level path Gitee actually implements, injecting params.repo={r}.
+func rewriteGiteeIssuePath(p string, params ParamMap) (string, ParamMap) {
+	m := giteeIssueRe.FindStringSubmatch(p)
+	if m == nil {
+		return p, params
+	}
+	np := fmt.Sprintf("/repos/%s/issues", m[1])
+	if m[4] != "" {
+		np += "/" + m[4]
+	}
+	if m[5] != "" {
+		np += m[5]
+	}
+	if params == nil {
+		params = ParamMap{}
+	}
+	if _, exists := params["repo"]; !exists {
+		params["repo"] = m[2]
+	}
+	return np, params
+}
+
 func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
+	w.Header().Set("X-Request-Id", rid)
 	fp, scope, ok := s.authenticate(r)
 	if !ok {
 		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
@@ -502,33 +637,35 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var req proxyRequest
 	dec := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody))
 	if err := dec.Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
 
 	base, token, err := s.endpoint(req.Platform)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
+	}
+	if req.Platform == "gitee" {
+		req.Path, req.Params = rewriteGiteeIssuePath(req.Path, req.Params)
 	}
 	if !validProxyPath(req.Path) {
-		writeErr(w, http.StatusBadRequest, "path must start with '/' and contain no '..'")
+		writeErrID(w, rid, http.StatusBadRequest, "path must start with '/' and no segment may equal '..' (git refs like main...main are fine)")
 		return
 	}
-
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
 		method = http.MethodGet
 	}
 	if scope == scopeRO && method != http.MethodGet {
 		s.cfg.audit(rid, fp, req.Platform, method, req.Path, 403, "scope-denied")
-		writeErrID(w, rid, http.StatusForbidden, "token scope is read-only: GET only on /proxy (use an rw token for writes)")
+		writeScopeErr(w, rid, scope, "token scope is read-only: GET only on /proxy (use an rw token for writes)")
 		return
 	}
 
 	u, err := url.Parse(base + req.Path)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad path: "+err.Error())
+		writeErrID(w, rid, http.StatusBadRequest, "bad path: "+err.Error())
 		return
 	}
 	q := u.Query()
@@ -544,7 +681,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if req.Body != nil {
 		b, err := json.Marshal(req.Body)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "bad body: "+err.Error())
+			writeErrID(w, rid, http.StatusBadRequest, "bad body: "+err.Error())
 			return
 		}
 		bodyReader = bytes.NewReader(b)
@@ -552,7 +689,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	out, err := http.NewRequestWithContext(r.Context(), method, u.String(), bodyReader)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
 	}
 	out.Header.Set("User-Agent", "agent-proxy/1.0")
@@ -569,7 +706,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
 		s.cfg.audit(rid, fp, req.Platform, method, req.Path, 502, safe)
-		writeErr(w, http.StatusBadGateway, safe)
+		writeErrID(w, rid, http.StatusBadGateway, safe)
 		return
 	}
 	defer resp.Body.Close()
@@ -582,6 +719,13 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
+	}
+	if resp.StatusCode >= 400 {
+		// Issue #6: upstream errors keep their status code but always carry
+		// request_id + sanitized reason, instead of a bare passthrough.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		wrapUpstreamError(w, rid, resp.StatusCode, raw)
+		return
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
@@ -691,7 +835,7 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	}
 	if scope != scopeRW {
 		s.cfg.audit(rid, fp, req.Platform, "POST", req.Path, 403, "scope-denied")
-		writeErrID(w, rid, http.StatusForbidden, "token scope is read-only: /commit needs an rw token")
+		writeScopeErr(w, rid, scope, "token scope is read-only: /commit needs an rw token")
 		return
 	}
 
@@ -810,7 +954,8 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if scope != scopeRW {
-		writeErrID(w, rid, http.StatusForbidden, "token scope is read-only: /append needs an rw token")
+		s.cfg.audit(rid, fp, "-", "POST", r.URL.Path, 403, "scope-denied")
+		writeScopeErr(w, rid, scope, "token scope is read-only: /append needs an rw token")
 		return
 	}
 
@@ -893,6 +1038,8 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 
 	newContent := content
 	if content != "" && !strings.HasSuffix(content, "\n") {
+		// Ensure the previous last line is terminated so two appends can
+		// never glue into one line (issue #10).
 		newContent += "\n"
 	}
 	newContent += req.Text
@@ -904,6 +1051,27 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	}
 	code, body := s.doCommit(r.Context(), rid, fp, req2)
 	s.cfg.audit(rid, fp, req.Platform, "APPEND", req.Path, code, "")
+	if code/100 == 2 {
+		// Structured response (issue #10): the caller gets the write position
+		// so it can do safe read-then-append reasoning without refetching.
+		var upstream interface{}
+		_ = json.Unmarshal(body, &upstream)
+		lineStart := 1
+		if t := strings.TrimRight(content, "\n"); t != "" {
+			lineStart = strings.Count(t, "\n") + 2
+		}
+		totalLines := strings.Count(strings.TrimRight(newContent, "\n"), "\n") + 1
+		appendedLines := strings.Count(strings.TrimRight(req.Text, "\n"), "\n") + 1
+		writeJSON(w, code, map[string]interface{}{
+			"path":           req.Path,
+			"appended_lines": appendedLines,
+			"line_start":     lineStart,
+			"total_lines":    totalLines,
+			"commit":         upstream,
+			"request_id":     rid,
+		})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
@@ -918,12 +1086,14 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"header": "Authorization: Bearer <token> (preferred)",
 			"query":  "?token=<token> (compat; token ends up in proxy logs)",
 			"scopes": map[string]string{
-				"ro": "read-only: /read /manifest /changes /search and GET /proxy",
+				"ro": "read-only: /read /manifest /changes /search /events and GET /proxy",
 				"rw": "full access incl. /commit /append and non-GET /proxy",
 			},
+			"issuance": "operator hashes tokens offline: echo -n <token> | sha256sum; token_hashes.txt line format '<hash>' (rw) or '<hash>:ro' / '<hash>:rw'; edit + kill -HUP to hot-reload",
+			"denied":   "writes with an ro token return 403 {\"error\":..., \"scope\":\"ro\", \"request_id\":...}",
 		},
 		"endpoints": map[string]interface{}{
-			"GET /health":   "liveness, no auth",
+			"GET /health":   "liveness, no auth; includes token_scopes {ro:n,rw:n} and hooks_ready",
 			"GET /manifest": "this document, no auth required but token accepted",
 			"GET /read": map[string]interface{}{
 				"params": map[string]string{
@@ -933,7 +1103,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"path":     "file path, required, supports subdirs",
 					"branch":   "default main",
 				},
-				"returns": "content as plain text (server decodes base64)",
+				"returns": "content as plain text (server decodes base64); errors carry request_id",
 			},
 			"POST /commit": map[string]interface{}{
 				"body": map[string]string{
@@ -957,23 +1127,26 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"message":  "commit message",
 					"branch":   "default main",
 				},
-				"note": "serialized per path; safe for log-style writes",
+				"response": "{\"appended_lines\":N,\"line_start\":X,\"total_lines\":Y,\"commit\":{...},\"request_id\":...}",
+				"note":     "serialized per path, content never lost; under concurrency ORDER IS NOT GUARANTEED — include timestamps in text if order matters. Missing trailing newline is normalized before append",
 			},
 			"POST /proxy": map[string]interface{}{
 				"body": map[string]string{
 					"platform": "github|gitee",
 					"method":   "GET/POST/PUT/PATCH/DELETE",
-					"path":     "starts with '/', no '..' allowed",
+					"path":     "starts with '/', no '/'-segment may equal '..'; git refs like 'main...main' are allowed",
 					"params":   "query params; numbers/booleans auto-coerced to strings",
 					"body":     "upstream JSON body, omit for GET",
 				},
+				"gitee_rewrite":   "paths /repos/{o}/{r}/issues/{n}[/comments] are auto-rewritten to owner-level /repos/{o}/issues/{n} with params.repo={r} (Gitee API quirk)",
+				"upstream_errors": "status preserved; body gets request_id + upstream_status injected (JSON) or wrapped (non-JSON)",
 			},
 			"GET /changes": map[string]interface{}{
 				"params": map[string]string{
-					"platform": "github only (gitee lacks a since filter)",
+					"platform": "github|gitee (gitee filters client-side after fetch)",
 					"owner":    "string, required",
 					"repo":     "string, required",
-					"since":    "RFC3339 timestamp, commits pushed after this",
+					"since":    "RFC3339 timestamp, required, validated locally (400 + reason if malformed)",
 					"branch":   "default main",
 				},
 			},
@@ -985,23 +1158,40 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"q":           "substring matched against file paths (and content when content=1)",
 					"path_prefix": "optional path prefix filter",
 					"branch":      "default main",
-					"content":     "optional: 1 to grep file contents (max 10 files)",
-					"max":         "max path results (default 20)",
+					"content":     "optional: 1 to grep file contents (max 10 files fetched, 3 matching lines each)",
+					"max":         "max path results (default 20, cap 200)",
 				},
+				"count_semantics": "count = len(paths) normally; with content=1 count = len(content_hits) and path_match_count carries the path-match total. Arrays are [] not null",
+			},
+			"POST /hooks/{platform}": map[string]interface{}{
+				"note":    "webhook receiver for github|gitee — called by the platform, NOT by agents; proxy token NOT required",
+				"auth":    "github: X-Hub-Signature-256 (HMAC-SHA256 of raw body with GITHUB_WEBHOOK_SECRET); gitee: X-Gitee-Token (password) or X-Gitee-Signature",
+				"secrets": "env only: GITHUB_WEBHOOK_SECRET / GITEE_WEBHOOK_SECRET; never logged or returned",
+				"storage": "append-only EVENTS_LOG (default ./events.log), in-memory ring of 2000",
+			},
+			"GET /events": map[string]interface{}{
+				"params": map[string]string{
+					"since": "event id cursor (returns events with id > since)",
+					"repo":  "optional owner/repo filter (suffix match)",
+					"limit": "default 100, cap 500",
+				},
+				"response": "{\"cursor\":<last id>,\"events\":[...],\"count\":N,\"total_kept\":N}",
 			},
 		},
 		"limits": map[string]string{
 			"body":            fmt.Sprintf("%d MB", s.cfg.MaxBody/(1024*1024)),
-			"path":            "no '..', no scheme; upstream host is fixed per platform",
-			"upstream_errors": "returned with status code preserved + request_id + sanitized reason",
+			"path":            "no '/'-segment equal to '..' (percent-encoded %2e%2e decoded first); no scheme; upstream host is fixed per platform",
+			"upstream_errors": "status preserved + X-Request-Id header + request_id + sanitized reason in body",
 		},
 	})
 }
 
 // handleChanges returns commits pushed after a timestamp — cheap incremental
-// sync instead of full comparisons. GitHub only (its API has a since filter).
+// sync instead of full comparisons. GitHub uses the API's since filter;
+// Gitee lacks one, so we fetch the recent page and filter client-side.
 func (s *server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
+	w.Header().Set("X-Request-Id", rid)
 	fp, _, ok := s.authenticate(r)
 	if !ok {
 		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
@@ -1013,8 +1203,8 @@ func (s *server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	if platform == "" {
 		platform = "github"
 	}
-	if platform != "github" {
-		writeErrID(w, rid, http.StatusBadRequest, "/changes supports platform=github only (gitee API has no since filter; use /proxy GET /repos/{o}/{r}/commits and filter client-side)")
+	if platform != "github" && platform != "gitee" {
+		writeErrID(w, rid, http.StatusBadRequest, "platform must be github or gitee")
 		return
 	}
 	owner, repo := q.Get("owner"), q.Get("repo")
@@ -1027,17 +1217,31 @@ func (s *server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusBadRequest, "owner, repo and since (RFC3339) are required")
 		return
 	}
+	sinceTime, err := time.Parse(time.RFC3339, since)
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, "since must be RFC3339, e.g. 2026-12-05T13:00:00Z")
+		return
+	}
 	base, token, err := s.endpoint(platform)
 	if err != nil {
 		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
 	}
-	target := fmt.Sprintf("%s/repos/%s/%s/commits?sha=%s&since=%s",
-		base, url.PathEscape(owner), url.PathEscape(repo), url.QueryEscape(branch), url.QueryEscape(since))
-	req2, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+	target := fmt.Sprintf("%s/repos/%s/%s/commits", base, url.PathEscape(owner), url.PathEscape(repo))
+	parsed, _ := url.Parse(target)
+	pq := parsed.Query()
+	pq.Set("sha", branch)
+	pq.Set("per_page", "100")
+	if platform == "gitee" {
+		pq.Set("access_token", token)
+	}
+	parsed.RawQuery = pq.Encode()
+	req2, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
 	req2.Header.Set("User-Agent", "agent-proxy/1.0")
-	req2.Header.Set("Authorization", "Bearer "+token)
-	req2.Header.Set("Accept", "application/vnd.github+json")
+	if platform == "github" {
+		req2.Header.Set("Authorization", "Bearer "+token)
+		req2.Header.Set("Accept", "application/vnd.github+json")
+	}
 	resp, err := s.cfg.HTTPClient.Do(req2)
 	if err != nil {
 		s.cfg.audit(rid, fp, platform, "GET", "/changes", 502, sanitizeUpstreamErr(err))
@@ -1058,7 +1262,7 @@ func (s *server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
 	if resp.StatusCode/100 != 2 {
-		writeErrID(w, rid, resp.StatusCode, "upstream: "+string(body))
+		wrapUpstreamError(w, rid, resp.StatusCode, body)
 		return
 	}
 	if err := json.Unmarshal(body, &commits); err != nil {
@@ -1067,6 +1271,9 @@ func (s *server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]interface{}, 0, len(commits))
 	for _, c := range commits {
+		if c.Commit.Author.Date.Before(sinceTime) {
+			continue
+		}
 		msg := c.Commit.Message
 		if i := strings.IndexByte(msg, '\n'); i >= 0 {
 			msg = msg[:i]
@@ -1116,9 +1323,23 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
 	}
-	treeTarget := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1",
+	// Issue #4: the tree request previously authenticated only on GitHub
+	// (header); Gitee needs access_token in the query or it silently 401s
+	// into an empty result.
+	treeTarget := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s",
 		base, url.PathEscape(owner), url.PathEscape(repo), url.QueryEscape(branch))
-	req2, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, treeTarget, nil)
+	parsedTree, perr := url.Parse(treeTarget)
+	if perr != nil {
+		writeErrID(w, rid, http.StatusBadRequest, "bad branch name")
+		return
+	}
+	tq := parsedTree.Query()
+	tq.Set("recursive", "1")
+	if platform == "gitee" {
+		tq.Set("access_token", token)
+	}
+	parsedTree.RawQuery = tq.Encode()
+	req2, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, parsedTree.String(), nil)
 	req2.Header.Set("User-Agent", "agent-proxy/1.0")
 	if platform == "github" {
 		req2.Header.Set("Authorization", "Bearer "+token)
@@ -1138,13 +1359,18 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		} `json:"tree"`
 		Truncated bool `json:"truncated"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, s.cfg.MaxBody)).Decode(&tree); err != nil {
+	treeBody, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	if resp.StatusCode/100 != 2 {
+		wrapUpstreamError(w, rid, resp.StatusCode, treeBody)
+		return
+	}
+	if err := json.Unmarshal(treeBody, &tree); err != nil {
 		writeErrID(w, rid, http.StatusBadGateway, "bad upstream response: "+err.Error())
 		return
 	}
 	s.cfg.audit(rid, fp, platform, "GET", "/search", resp.StatusCode, "")
 	ql := strings.ToLower(query)
-	var paths []map[string]interface{}
+	paths := []map[string]interface{}{} // never null in JSON (issue #5)
 	for _, e := range tree.Tree {
 		if e.Type != "blob" {
 			continue
@@ -1160,6 +1386,7 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	pathMatchCount := len(paths)
 	result := map[string]interface{}{
 		"count": len(paths), "paths": paths, "truncated_tree": tree.Truncated,
 	}
@@ -1236,9 +1463,194 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 				hits = append(hits, hit{Path: p["path"].(string), Lines: lines})
 			}
 		}
+		// Issue #5: count must reflect the primary result set. In content mode
+		// that's the content hits — a caller checking count==0 to skip would
+		// otherwise miss real matches.
 		result["content_hits"] = hits
+		result["count"] = len(hits)
+		result["path_match_count"] = pathMatchCount
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// ---------- webhook receiver + event cursor (issue #11) ----------
+
+func verifyHMACSignature(sig, secret string, body []byte) bool {
+	if !strings.HasPrefix(sig, "sha256=") {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	expected := hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(sig[7:]), []byte(expected))
+}
+
+// handleHook receives platform webhook pushes. It is called by GitHub/Gitee,
+// NOT by agents — auth is the webhook signature, never a proxy token.
+// Configure the webhook URL as https://<host>/hooks/github (or /hooks/gitee)
+// and set GITHUB_WEBHOOK_SECRET / GITEE_WEBHOOK_SECRET in the environment.
+func (s *server) handleHook(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	w.Header().Set("X-Request-Id", rid)
+	platform := strings.TrimPrefix(r.URL.Path, "/hooks/")
+	if platform != "github" && platform != "gitee" {
+		writeErrID(w, rid, http.StatusNotFound, "unknown platform: "+platform)
+		return
+	}
+	secret := s.cfg.GitHubWebhookSecret
+	if platform == "gitee" {
+		secret = s.cfg.GiteeWebhookSecret
+	}
+	if secret == "" {
+		writeErrID(w, rid, http.StatusServiceUnavailable, platform+" webhook secret not configured (GITHUB_WEBHOOK_SECRET / GITEE_WEBHOOK_SECRET)")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 512*1024))
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, "read body failed")
+		return
+	}
+	verified := false
+	if platform == "github" {
+		verified = verifyHMACSignature(r.Header.Get("X-Hub-Signature-256"), secret, raw)
+	} else {
+		// Gitee sends the webhook password verbatim in X-Gitee-Token, or an
+		// HMAC-SHA256 in X-Gitee-Signature (format "sha256=...").
+		if r.Header.Get("X-Gitee-Token") == secret {
+			verified = true
+		} else {
+			verified = verifyHMACSignature(r.Header.Get("X-Gitee-Signature"), secret, raw)
+		}
+	}
+	if !verified {
+		s.cfg.audit(rid, "-", platform, "POST", "/hooks/"+platform, 401, "webhook-signature-invalid")
+		writeErrID(w, rid, http.StatusUnauthorized, "webhook signature invalid")
+		return
+	}
+
+	var payload map[string]interface{}
+	_ = json.Unmarshal(raw, &payload)
+	evType := r.Header.Get("X-GitHub-Event")
+	if evType == "" {
+		evType = r.Header.Get("X-Gitee-Event")
+	}
+	if evType == "" {
+		evType = "unknown"
+	}
+	repo := ""
+	if repoObj, ok := payload["repository"].(map[string]interface{}); ok {
+		if fn, ok := repoObj["full_name"].(string); ok && fn != "" {
+			repo = fn
+		} else if p, _ := repoObj["path"].(string); p != "" {
+			if ns, _ := repoObj["namespace"].(string); ns != "" {
+				repo = ns + "/" + p
+			} else {
+				repo = p
+			}
+		}
+	}
+	ref, _ := payload["ref"].(string)
+	sha, _ := payload["after"].(string)
+	if sha == "" {
+		sha, _ = payload["sha"].(string)
+	}
+	action, _ := payload["action"].(string)
+
+	ev := map[string]interface{}{
+		"ts":       time.Now().UTC().Format(time.RFC3339),
+		"platform": platform,
+		"event":    evType,
+		"repo":     repo,
+	}
+	if ref != "" {
+		ev["ref"] = ref
+	}
+	if sha != "" {
+		ev["sha"] = sha[:min(len(sha), 10)]
+	}
+	if action != "" {
+		ev["action"] = action
+	}
+	if commits, ok := payload["commits"].([]interface{}); ok {
+		ev["commits"] = len(commits)
+	} else if n, ok := payload["total_commits_count"].(float64); ok {
+		ev["commits"] = int(n)
+	}
+
+	s.cfg.EventsMu.Lock()
+	ev["id"] = s.cfg.EventsNextID
+	s.cfg.EventsNextID++
+	s.cfg.Events = append(s.cfg.Events, ev)
+	if len(s.cfg.Events) > 2000 {
+		s.cfg.Events = s.cfg.Events[len(s.cfg.Events)-2000:]
+	}
+	b, _ := json.Marshal(ev)
+	_, _ = s.cfg.EventsFile.Write(append(b, '\n'))
+	s.cfg.EventsMu.Unlock()
+
+	s.cfg.audit(rid, "-", platform, "POST", "/hooks/"+platform, 200, "event="+evType+" repo="+repo)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "event_id": ev["id"], "request_id": rid})
+}
+
+// handleEvents serves the append-only webhook event log as a cursor stream:
+// GET /events?since=<id>&repo=<owner/repo>&limit=N → events with id > since.
+// Any valid token (ro or rw) may read.
+func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	w.Header().Set("X-Request-Id", rid)
+	fp, _, ok := s.authenticate(r)
+	if !ok {
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	q := r.URL.Query()
+	var since int64 = -1
+	if v := q.Get("since"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			writeErrID(w, rid, http.StatusBadRequest, "since must be a non-negative integer event id")
+			return
+		}
+		since = n
+	}
+	repo := q.Get("repo")
+	limit := 100
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 500 {
+		limit = n
+	}
+
+	s.cfg.EventsMu.Lock()
+	events := []map[string]interface{}{}
+	cursor := since
+	for _, ev := range s.cfg.Events {
+		id, _ := ev["id"].(float64)
+		if int64(id) <= since {
+			continue
+		}
+		if repo != "" {
+			rp, _ := ev["repo"].(string)
+			if rp != repo && !strings.HasSuffix(rp, "/"+repo) {
+				continue
+			}
+		}
+		events = append(events, ev)
+		cursor = int64(id)
+		if len(events) >= limit {
+			break
+		}
+	}
+	total := len(s.cfg.Events)
+	s.cfg.EventsMu.Unlock()
+
+	s.cfg.audit(rid, fp, "-", "GET", "/events", 200, "")
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"cursor":     cursor,
+		"count":      len(events),
+		"events":     events,
+		"total_kept": total,
+		"request_id": rid,
+	})
 }
 
 func main() {
@@ -1259,8 +1671,10 @@ func main() {
 	mux.HandleFunc("/read", s.handleRead)
 	mux.HandleFunc("/changes", s.handleChanges)
 	mux.HandleFunc("/search", s.handleSearch)
+	mux.HandleFunc("/hooks/", s.handleHook)
+	mux.HandleFunc("/events", s.handleEvents)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /commit /append /proxy /changes /search")
+		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /commit /append /proxy /changes /search /events /hooks/{platform}")
 	})
 
 	ch := make(chan os.Signal, 1)
