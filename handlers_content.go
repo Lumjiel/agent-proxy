@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -42,105 +39,34 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusBadRequest, "owner, repo and path are required")
 		return
 	}
-	base, token, err := s.endpoint(platform)
+	_, token, err := s.endpoint(platform)
 	if err != nil {
 		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	u := fmt.Sprintf("%s/repos/%s/%s/contents/%s",
-		base, url.PathEscape(owner), url.PathEscape(repo), escapeAPIPath(filePath))
-	parsed, err := url.Parse(u)
-	if err != nil {
-		writeErrID(w, rid, http.StatusBadRequest, "bad path")
-		return
-	}
-	pq := parsed.Query()
-	if platform == "gitee" {
-		pq.Set("access_token", token)
-	}
-	pq.Set("ref", branch)
-	parsed.RawQuery = pq.Encode()
-
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
-	if err != nil {
-		writeErrID(w, rid, http.StatusInternalServerError, err.Error())
-		return
-	}
-	req.Header.Set("User-Agent", "agent-proxy/1.0")
-	if platform == "github" {
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/vnd.github+json")
-	}
-
-	resp, err := s.cfg.HTTPClient.Do(req)
-	if err != nil {
-		safe := sanitizeUpstreamErr(err)
-		s.cfg.audit(rid, fp, platform, "GET", filePath, 502, safe)
-		writeErrID(w, rid, http.StatusBadGateway, safe)
-		return
-	}
-	defer resp.Body.Close()
-	s.cfg.audit(rid, fp, platform, "GET", filePath, resp.StatusCode, "read")
-
-	if resp.StatusCode == http.StatusNotFound {
-		w.Header().Set("X-Request-Id", rid)
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "file not found", "path": filePath, "request_id": rid,
-		})
-		return
-	}
-	if resp.StatusCode/100 != 2 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		writeErrID(w, rid, resp.StatusCode, fmt.Sprintf("read failed (%d): %s", resp.StatusCode, string(b)))
-		return
-	}
-
-	// Gitee may answer a missing path with a directory-listing array (HTTP 200)
-	// instead of a 404 object. Treat any array response as "file not found".
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "read upstream body failed: "+err.Error())
-		return
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
-		s.cfg.audit(rid, fp, platform, "GET", filePath, http.StatusNotFound, "gitee-array-missing-path")
-		w.Header().Set("X-Request-Id", rid)
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "file not found", "path": filePath, "request_id": rid,
-		})
-		return
-	}
-
-	var info struct {
-		SHA      string `json:"sha"`
-		Size     int    `json:"size"`
-		Content  string `json:"content"`
-		Encoding string `json:"encoding"`
-	}
-	if err := json.Unmarshal(trimmed, &info); err != nil {
-		writeErrID(w, rid, http.StatusBadGateway, "bad upstream response: "+err.Error())
-		return
-	}
-
-	plain := ""
-	if info.Content != "" && info.Encoding == "base64" {
-		clean := strings.NewReplacer("\n", "", "\r", "").Replace(info.Content)
-		decoded, err := base64.StdEncoding.DecodeString(clean)
-		if err != nil {
-			writeErrID(w, rid, http.StatusBadGateway, "content decode failed: "+err.Error())
+	// Raw media type on GitHub (raw=true): the server uplink to GitHub is
+	// transfer-bound, and base64 JSON inflates every read by ~33%. Gitee has
+	// no raw media type — fetchFile falls back to JSON there. sha is
+	// best-effort from the write-path cache in raw mode.
+	sha, size, plain, status, ferr := s.fetchFile(r.Context(), platform, owner, repo, filePath, branch, token, true)
+	s.cfg.audit(rid, fp, platform, "GET", filePath, status, "read")
+	if ferr != nil {
+		if status == http.StatusNotFound {
+			w.Header().Set("X-Request-Id", rid)
+			writeJSON(w, http.StatusNotFound, map[string]string{
+				"error": "file not found", "path": filePath, "request_id": rid,
+			})
 			return
 		}
-		plain = string(decoded)
-	} else {
-		plain = info.Content
+		writeErrID(w, rid, status, ferr.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"path":    filePath,
-		"sha":     info.SHA,
-		"size":    info.Size,
+		"sha":     sha,
+		"size":    size,
 		"branch":  branch,
 		"content": plain,
 	})
@@ -239,7 +165,7 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	// string, then the commit inside doCommit creates it.
 	content := ""
 	sha := ""
-	if fsha, _, plain, status, ferr := s.fetchFile(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token); ferr != nil {
+	if fsha, _, plain, status, ferr := s.fetchFile(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token, false); ferr != nil {
 		if status != http.StatusNotFound {
 			writeErrID(w, rid, http.StatusBadGateway, ferr.Error())
 			return

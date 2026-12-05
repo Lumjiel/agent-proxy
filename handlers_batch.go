@@ -78,7 +78,7 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		go func(i int, p string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			sha, size, plain, status, err := s.fetchFile(batchCtx, req.Platform, req.Owner, req.Repo, p, req.Ref, token)
+			sha, size, plain, status, err := s.fetchFile(batchCtx, req.Platform, req.Owner, req.Repo, p, req.Ref, token, true)
 			res := itemResult{Path: p, Status: status}
 			if err != nil {
 				res.Error = err.Error()

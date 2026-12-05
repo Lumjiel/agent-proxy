@@ -53,7 +53,13 @@ func sanitizeUpstreamErr(err error) string {
 // API of either platform. Shared by /read-style flows and /batch-read.
 // status is the per-item status to report (200/404/502/...); err is nil on
 // success. Gitee quirk handled: missing path may come back as a 200 array.
-func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath, branch, token string) (sha string, size int, plain string, status int, err error) {
+//
+// raw=true (GitHub only) requests the file via the raw media type instead of
+// base64 JSON: ~33% fewer bytes on the wire. Measured 2026-12-05: the server
+// uplink to GitHub is transfer-bound (~16KB/s international at peak), so
+// byte reduction is the only lever. In raw mode the blob sha is NOT in the
+// response — it is best-effort from the write-path cache ("" when unknown).
+func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath, branch, token string, raw bool) (sha string, size int, plain string, status int, err error) {
 	base, _, _ := s.endpoint(platform)
 	u := fmt.Sprintf("%s/repos/%s/%s/contents/%s",
 		base, url.PathEscape(owner), url.PathEscape(repo), escapeAPIPath(filePath))
@@ -76,21 +82,33 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 	req.Header.Set("User-Agent", "agent-proxy/1.0")
 	if platform == "github" {
 		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/vnd.github+json")
+		accept := "application/vnd.github+json"
+		if raw {
+			accept = "application/vnd.github.raw"
+		}
+		req.Header.Set("Accept", accept)
 	}
 	resp, derr := s.cfg.HTTPClient.Do(req)
 	if derr != nil {
 		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(derr))
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
-	trimmed := bytes.TrimSpace(raw)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	trimmed := bytes.TrimSpace(body)
 	if resp.StatusCode == http.StatusNotFound || (len(trimmed) > 0 && trimmed[0] == '[') {
 		return "", 0, "", http.StatusNotFound, errors.New("file not found")
 	}
 	if resp.StatusCode/100 != 2 {
 		return "", 0, "", resp.StatusCode, fmt.Errorf("read failed (%d): %.200s", resp.StatusCode, string(trimmed))
 	}
+
+	if raw && platform == "github" {
+		// Raw body IS the file content. No JSON envelope → no sha/size fields;
+		// sha comes from the cache when the write path has seen this file.
+		sha, _ = s.cfg.SHA.get(shaKey(platform, owner, repo, branch, filePath))
+		return sha, len(trimmed), string(trimmed), http.StatusOK, nil
+	}
+
 	var info struct {
 		SHA      string `json:"sha"`
 		Size     int    `json:"size"`

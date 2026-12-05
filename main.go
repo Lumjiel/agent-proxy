@@ -28,9 +28,11 @@ package main
 import (
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -84,9 +86,34 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	// systemd socket activation: when started via agent-proxy.socket, the
+	// listening socket is owned by systemd and survives service restarts, so
+	// deploys no longer open a ~2s window of connection-refused 502s behind
+	// nginx (observed live on 2026-12-05).
+	ln, err := listener()
+	if err != nil {
+		log.Fatalf("listen error: %v", err)
+	}
 	log.Printf("agent-proxy listening on %s (tokens=%d, gitee=%v, github=%v)",
 		cfg.ListenAddr, len(cfg.TokenCache), cfg.GiteeToken != "", cfg.GitHubToken != "")
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
 }
+
+// listener returns the systemd-passed socket when socket activation is in
+// play, otherwise a plain TCP listener on cfg.ListenAddr.
+func listener() (net.Listener, error) {
+	if os.Getenv("LISTEN_FDS") != "" && os.Getenv("LISTEN_PID") == strconv.Itoa(os.Getpid()) {
+		f := os.NewFile(3, "systemd-listener")
+		ln, err := net.FileListener(f)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("using systemd socket activation (fd 3)")
+		return ln, nil
+	}
+	return net.Listen("tcp", cfgListenAddr())
+}
+
+func cfgListenAddr() string { return envOr("LISTEN_ADDR", defaultListen) }

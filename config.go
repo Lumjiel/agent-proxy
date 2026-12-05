@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -58,6 +59,9 @@ type config struct {
 
 	// Runtime metrics (issue #18)
 	Metrics *metricsReg
+
+	// Optional proxy for GitHub upstream calls only (Gitee stays direct).
+	githubProxyURL *url.URL
 }
 
 func envOr(key, fallback string) string {
@@ -86,6 +90,18 @@ func loadConfig() (*config, error) {
 		return nil, fmt.Errorf("open audit log: %w", err)
 	}
 
+	// Optional upstream proxy for GitHub only (2026-12-05 round 3: the
+	// server's direct international link to GitHub measured 27KB/s while the
+	// local sing-box proxy delivered 929KB/s — 35x). Gitee stays direct: it
+	// is domestic and the proxy adds nothing. Parsed BEFORE the config
+	// literal so the transport closure can capture it.
+	var githubProxy *url.URL
+	if ghProxy := strings.TrimSpace(os.Getenv("UPSTREAM_GITHUB_PROXY")); ghProxy != "" {
+		if u, err := url.Parse(ghProxy); err == nil {
+			githubProxy = u
+		}
+	}
+
 	c := &config{
 		GitHubToken: strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
 		GiteeToken:  strings.TrimSpace(os.Getenv("GITEE_TOKEN")),
@@ -104,12 +120,27 @@ func loadConfig() (*config, error) {
 			// timingRT adds upstream-time accounting (#18) and local rate
 			// limiting (#16) on top of the pooled transport (#12).
 			Transport: timingRT{base: &http.Transport{
+				Proxy: func(r *http.Request) (*url.URL, error) {
+					// GitHub goes through the configured proxy (sing-box),
+					// Gitee/domestic traffic stays direct.
+					if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
+						return githubProxy, nil
+					}
+					return nil, nil
+				},
 				MaxIdleConns:          200,
 				MaxIdleConnsPerHost:   32,
 				MaxConnsPerHost:       64,
 				IdleConnTimeout:       90 * time.Second,
 				TLSHandshakeTimeout:   5 * time.Second,
 				ResponseHeaderTimeout: 20 * time.Second,
+				// NOTE: deliberately NOT enabling HTTP/2. Tested live
+				// (2026-12-05): h2 multiplexes concurrent 1MB transfers onto
+				// one TCP connection and GitHub's flow control stalls them
+				// ("timeout awaiting response headers" at 20-30s). HTTP/1.1
+				// gives each concurrent transfer its own pooled connection —
+				// the right shape for large-payload fan-out. Small-request
+				// handshake cost is already amortized by the pool.
 			}},
 		},
 	}
