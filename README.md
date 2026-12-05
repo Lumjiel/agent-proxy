@@ -33,14 +33,22 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 - 服务器持有全部真密钥，收到请求后注入密钥、转发到 GitHub/Gitee、把结果原样返回
 - 真密钥从头到尾不进 Agent 的上下文——泄露面从"GitHub 账号"缩小到"一个可随时撤销的代理 token"
 
-### 四个端点
+### 端点全景（`GET /manifest` 自描述，Agent 拿不准就查它）
 
-| 端点 | 干什么 | 为谁设计 |
-|---|---|---|
-| `GET /read` | 读仓库文件，**服务端解码 base64 返回明文** | LLM 自己解 base64 很不可靠，长文件必翻车，所以在服务端解掉 |
-| `POST /commit` | 写文件：传明文内容，服务端自动 base64 编码、查 sha、判断新建/更新 | 不用让 Agent 懂 Contents API 的细节 |
-| `POST /proxy` | 通用转发：GitHub/Gitee 任意 method + path + params + body | 全能力覆盖：Issues、PR、Actions、Releases、Webhooks、GraphQL 都走这 |
-| `GET /health` | 健康检查（不暴露任何密钥信息） | 监控用 |
+| 端点 | 干什么 |
+|---|---|
+| `GET /read` | 读文件，服务端解码返回明文（GitHub 走 raw media type 省 33% 字节） |
+| `POST /commit` | 写文件：传明文，服务端编码+查 sha；支持 `expected_sha` 乐观锁（409 冲突） |
+| `POST /append` | 追加日志：同路径串行、换行规范化，响应带 `line_start`/`total_lines` |
+| `POST /batch-read` | 一次取多文件（≤50），8 并发，partial/strict 两种失败语义 |
+| `POST /batch-commit` | 多文件提交：GitHub 走 Git Data API **原子提交**（单 commit，ref CAS 绝不覆盖）；Gitee 降级并发写并标注 `atomic:false` |
+| `POST /proxy` | 通用转发：GitHub/Gitee 任意 REST API，全能力无白名单 |
+| `GET /changes` | 增量感知：某时间点以来的 commit 列表（双平台） |
+| `GET /search` | 文件树路径过滤 + 可选内容 grep |
+| `GET /events` | webhook 事件游标流（`POST /hooks/{platform}` 接收平台推送） |
+| `GET /metrics` | 运行时指标：按端点 p50/p95、proxy/upstream 拆账、429 计数 |
+| `GET /manifest` | 全部端点与参数 schema 的自描述文档 |
+| `GET /health` | 健康检查（含 token scope 分布） |
 
 ## 代码结构
 
@@ -78,6 +86,20 @@ cp .env.example .env
 source .env && ./agent-proxy
 ```
 
+生产环境建议配 systemd socket activation：监听 fd 由 systemd 持有，**服务重启零断连**（裸 restart 会产生 ~2s 的 connection-refused 502 窗口，真实踩过）：
+
+```ini
+# /etc/systemd/system/agent-proxy.socket
+[Unit]
+Description=agent-proxy listening socket
+[Socket]
+ListenStream=127.0.0.1:8080
+[Install]
+WantedBy=sockets.target
+```
+
+服务单元 `[Service]` 加一行 `Sockets=agent-proxy.socket`，代码自动检测 `LISTEN_FDS`。
+
 ### 4. 把能力接给 Agent
 
 编辑 [`AGENT_PROMPT.md`](AGENT_PROMPT.md)，替换里面的占位符（服务器地址、代理 token、Gitee 仓库），整段贴进 Agent 的记忆/文档区——这就是它的配置入口。
@@ -112,6 +134,17 @@ source .env && ./agent-proxy
 - **为什么服务端解码 base64？** Contents API 返回的 `content` 是 base64，LLM 解码长文本极不可靠。读记忆是这个工具最核心的场景，必须保证 Agent 拿到的直接是明文。
 - **为什么 `/commit` 是整文件覆盖？** Contents API 的模型就是这样，简化 Agent 的认知负担。代价是提示词里必须写清楚"先读后合并再写回"，否则一次写回就把整份记忆抹了。
 
+## 性能实测（生产环境，2026-12-05）
+
+| 项 | 数字 | 说明 |
+|---|---|---|
+| 二进制 | 10.3MB 单文件，运行时 ~1.5MB 内存 | Go 标准库，零第三方依赖 |
+| Gitee 单次读 | 132ms（连接复用） / 242ms（新建连接） | 差别全是 TLS 握手 |
+| sha 缓存二次写 | 4.0s → **1.49s** | 同文件第二次 /commit 跳过 GET sha |
+| GitHub 5 文件原子提交 | 1 个 commit，5.5-8.7s | Git Data API 5 个串行写阶段，写延迟 ~1.15s/次 |
+| GitHub 1MB 读取 | 直连 38s（27KB/s）→ **走代理 1.1s** | `UPSTREAM_GITHUB_PROXY`，仅 api.github.com 生效 |
+| 部署重启 | **零断连** | systemd socket activation |
+
 ## 配置参考
 
 见 [`.env.example`](.env.example)，全部环境变量：
@@ -126,13 +159,23 @@ source .env && ./agent-proxy
 | `AUDIT_LOG` | 审计日志路径 | `./audit.log` |
 | `MAX_BODY_MB` | 请求体上限 | `10` |
 | `UPSTREAM_TIMEOUT_SEC` | 上游超时 | `30` |
+| `UPSTREAM_GITHUB_PROXY` | 仅 api.github.com 走的 HTTP 代理（直连慢时实测 35 倍提速） | 直连 |
+| `BATCH_CONCURRENCY` | 批端点并发数（≤32） | `8` |
+| `RATE_LIMIT_GITHUB_CORE` / `RATE_LIMIT_GITHUB_SEARCH` / `RATE_LIMIT_GITEE` | 本地令牌桶，格式 `rate:burst` 或 `off` | `1.4:25` / `0.4:5` / `10:20` |
+| `GITHUB_WEBHOOK_SECRET` / `GITEE_WEBHOOK_SECRET` | webhook 签名密钥（只从环境读） | 未设则 503 |
+| `EVENTS_LOG` | webhook 事件落盘路径 | `./events.log` |
+| `TOKEN_HASH_FILE` 行格式 | `<sha256>`（rw）或 `<sha256>:ro` / `:rw`，改完 `kill -HUP` 热生效 | — |
 
 ⚠️ `.env`、`token_hashes.txt`、`audit.log` 都不要进 git。
 
 ## 路线图
 
-- [ ] 失败 webhook 通知（连续失败 / 陌生 token 时推消息）
-- [ ] 多 token 作用域（不同 Agent 不同权限，定点撤销）
+- [x] ro/rw 双令牌分级（token_hashes.txt `hash:ro|rw`，403 带 scope 字段）
+- [x] webhook 事件接收 + 游标读取（/hooks/{platform} + /events）
+- [x] 批量读写（/batch-read、/batch-commit 原子提交）
+- [x] 运行时指标（/metrics，proxy/upstream 拆账）
+- [ ] 失败 webhook 通知（连续失败 / 陌生 token 时推消息给运营者）
+- [ ] /batch-delete（服务端串行批量删除，Contents API 删除需逐文件取 sha）
 - [ ] MCP 层（官方 go-sdk，给桌面端 Agent 用）
 
 ## 致谢
