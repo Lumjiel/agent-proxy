@@ -55,6 +55,17 @@ skills/
 | `GET /changes` | 某仓库自某时间点以来的 commit 列表（增量感知，GitHub/Gitee 都支持） |
 | `GET /search` | 文件树路径过滤 + 可选内容 grep（`content=1` 时 `count` = 内容命中数，`path_match_count` = 路径命中数） |
 | `GET /events` | 读取仓库 webhook 事件流（`?since=<游标id>&repo=<owner/repo>`），GitHub 平台已接入真实推送，不用再全量轮询 |
+| `POST /batch-read` | 一次取多个文件：`{platform,owner,repo,ref?,paths[],include_content?,strict?}`，8 并发，省掉逐个 `/read` 的往返 |
+
+## 往返合并表（同样的事，少花几倍时间）
+
+| 当前做法 | 建议 | 省下的往返 |
+|---|---|---|
+| 循环 10 次 `/read` | 1 次 `/batch-read` | 9 |
+| `/search` 后逐个读命中项 | `/search` 拿路径 → 一次 `/batch-read` | N-1 |
+| 先读 sha 再写 | 写时带 `expected_sha` | 1 |
+| 巡检 `/changes` + 逐个读 | `/changes` 后只批量读变更文件 | N-1 |
+| 频繁 `/health` 探活 | `/metrics`/`/manifest` 一次拿全量 | 多次 |
 
 ## 认证示例（/manifest 里也有）
 

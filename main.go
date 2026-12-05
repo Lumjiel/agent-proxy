@@ -131,7 +131,20 @@ func loadConfig() (*config, error) {
 		TokenHashes: strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
 		AuditFile:   af,
 		TokenCache:  make(map[string]tokenScope),
-		HTTPClient:  &http.Client{Timeout: time.Duration(timeoutSec) * time.Second},
+		HTTPClient: &http.Client{
+			Timeout: time.Duration(timeoutSec) * time.Second,
+			// Issue #12: default Transport keeps only 2 idle conns per host,
+			// so any real concurrency pays TCP+TLS handshake (~90ms) per
+			// request. Pool the connections.
+			Transport: &http.Transport{
+				MaxIdleConns:          200,
+				MaxIdleConnsPerHost:   32,
+				MaxConnsPerHost:       64,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   5 * time.Second,
+				ResponseHeaderTimeout: 20 * time.Second,
+			},
+		},
 	}
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
@@ -270,6 +283,16 @@ func (c *config) audit(rid, fp, platform, method, reqPath string, status int, no
 func newRequestID() string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
 	return hex.EncodeToString(sum[:])[:12]
+}
+
+// apiVersionHeader stamps every response with the API version (issue #19).
+// Compatibility policy: additive only — never rename/remove fields, new
+// endpoints get new paths, new params must be optional.
+func apiVersionHeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Agent-Proxy-Api", "1")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func fingerprint(token string) string {
@@ -1077,11 +1100,178 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+// fetchFile retrieves one file's plain content + metadata from the Contents
+// API of either platform. Shared by /read-style flows and /batch-read.
+// status is the per-item status to report (200/404/502/...); err is nil on
+// success. Gitee quirk handled: missing path may come back as a 200 array.
+func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath, branch, token string) (sha string, size int, plain string, status int, err error) {
+	base, _, _ := s.endpoint(platform)
+	u := fmt.Sprintf("%s/repos/%s/%s/contents/%s",
+		base, url.PathEscape(owner), url.PathEscape(repo), escapeAPIPath(filePath))
+	parsed, perr := url.Parse(u)
+	if perr != nil {
+		return "", 0, "", http.StatusBadRequest, perr
+	}
+	q := parsed.Query()
+	if platform == "gitee" {
+		q.Set("access_token", token)
+	}
+	if branch != "" {
+		q.Set("ref", branch)
+	}
+	parsed.RawQuery = q.Encode()
+	req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if rerr != nil {
+		return "", 0, "", http.StatusBadRequest, rerr
+	}
+	req.Header.Set("User-Agent", "agent-proxy/1.0")
+	if platform == "github" {
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/vnd.github+json")
+	}
+	resp, derr := s.cfg.HTTPClient.Do(req)
+	if derr != nil {
+		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(derr))
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	trimmed := bytes.TrimSpace(raw)
+	if resp.StatusCode == http.StatusNotFound || (len(trimmed) > 0 && trimmed[0] == '[') {
+		return "", 0, "", http.StatusNotFound, errors.New("file not found")
+	}
+	if resp.StatusCode/100 != 2 {
+		return "", 0, "", resp.StatusCode, fmt.Errorf("read failed (%d): %.200s", resp.StatusCode, string(trimmed))
+	}
+	var info struct {
+		SHA      string `json:"sha"`
+		Size     int    `json:"size"`
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if json.Unmarshal(trimmed, &info) != nil {
+		return "", 0, "", http.StatusBadGateway, errors.New("bad upstream response")
+	}
+	plain = info.Content
+	if info.Content != "" && info.Encoding == "base64" {
+		decoded, derr := base64.StdEncoding.DecodeString(
+			strings.NewReplacer("\n", "", "\r", "").Replace(info.Content))
+		if derr != nil {
+			return info.SHA, info.Size, "", http.StatusBadGateway, derr
+		}
+		plain = string(decoded)
+	}
+	return info.SHA, info.Size, plain, http.StatusOK, nil
+}
+
+// handleBatchRead fetches many files in one round trip (issue #13): the
+// client pays one proxy hop, the proxy fans out to the Contents API with
+// bounded concurrency. Read-only endpoint — ro tokens may call it.
+func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	w.Header().Set("X-Request-Id", rid)
+	fp, _, ok := s.authenticate(r)
+	if !ok {
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req struct {
+		Platform       string   `json:"platform"`
+		Owner          string   `json:"owner"`
+		Repo           string   `json:"repo"`
+		Ref            string   `json:"ref"`
+		Paths          []string `json:"paths"`
+		IncludeContent bool     `json:"include_content"`
+		Strict         bool     `json:"strict"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody)).Decode(&req); err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if req.Platform == "" {
+		req.Platform = "github"
+	}
+	if req.Ref == "" {
+		req.Ref = "main"
+	}
+	if req.Owner == "" || req.Repo == "" || len(req.Paths) == 0 {
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo and paths[] are required")
+		return
+	}
+	if len(req.Paths) > 50 {
+		writeErrID(w, rid, http.StatusBadRequest, "paths[] capped at 50 per batch")
+		return
+	}
+	_, token, err := s.endpoint(req.Platform)
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	start := time.Now()
+	const batchConcurrency = 8
+	sem := make(chan struct{}, batchConcurrency)
+	type itemResult struct {
+		Path    string `json:"path"`
+		Status  int    `json:"status"`
+		SHA     string `json:"sha,omitempty"`
+		Size    int    `json:"size,omitempty"`
+		Content string `json:"content,omitempty"`
+		Error   string `json:"error,omitempty"`
+	}
+	results := make([]itemResult, len(req.Paths))
+	var wg sync.WaitGroup
+	for i, p := range req.Paths {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, p string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sha, size, plain, status, err := s.fetchFile(r.Context(), req.Platform, req.Owner, req.Repo, p, req.Ref, token)
+			res := itemResult{Path: p, Status: status}
+			if err != nil {
+				res.Error = err.Error()
+			} else {
+				res.SHA, res.Size = sha, size
+				if req.IncludeContent {
+					res.Content = plain
+				}
+			}
+			results[i] = res
+		}(i, p)
+	}
+	wg.Wait()
+
+	failed := 0
+	for _, res := range results {
+		if res.Error != "" {
+			failed++
+		}
+	}
+	elapsed := time.Since(start).Milliseconds()
+	out := map[string]interface{}{
+		"ref":        req.Ref,
+		"count":      len(results),
+		"failed":     failed,
+		"partial":    failed > 0 && failed < len(results),
+		"total_ms":   elapsed,
+		"results":    results,
+		"request_id": rid,
+	}
+	status := http.StatusOK
+	if req.Strict && failed > 0 {
+		status = http.StatusFailedDependency // 424: all-or-nothing contract violated
+	}
+	s.cfg.audit(rid, fp, req.Platform, "POST", "/batch-read", status, fmt.Sprintf("paths=%d failed=%d %dms", len(results), failed, elapsed))
+	writeJSON(w, status, out)
+}
+
 // handleManifest describes every capability so agents can discover them
 // instead of guessing from docs.
 func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"service": "agent-proxy",
+		"api":     "1",
 		"auth": map[string]interface{}{
 			"header": "Authorization: Bearer <token> (preferred)",
 			"query":  "?token=<token> (compat; token ends up in proxy logs)",
@@ -1162,6 +1352,20 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"max":         "max path results (default 20, cap 200)",
 				},
 				"count_semantics": "count = len(paths) normally; with content=1 count = len(content_hits) and path_match_count carries the path-match total. Arrays are [] not null",
+			},
+			"POST /batch-read": map[string]interface{}{
+				"body": map[string]string{
+					"platform":        "github|gitee (default github)",
+					"owner":           "string, required",
+					"repo":            "string, required",
+					"ref":             "branch/tag/sha, default main",
+					"paths":           "array of file paths, required, cap 50",
+					"include_content": "default false (sha+size only)",
+					"strict":          "default false (partial success ok); true = 424 if any item fails",
+				},
+				"response":      "{\"ref\",\"count\",\"failed\",\"partial\",\"total_ms\",\"results\":[{path,status,sha,size,content?,error?}]}",
+				"concurrency":   "8 parallel upstream fetches",
+				"read_scope_ok": "ro tokens allowed (read-only)",
 			},
 			"POST /hooks/{platform}": map[string]interface{}{
 				"note":    "webhook receiver for github|gitee — called by the platform, NOT by agents; proxy token NOT required",
@@ -1671,11 +1875,16 @@ func main() {
 	mux.HandleFunc("/read", s.handleRead)
 	mux.HandleFunc("/changes", s.handleChanges)
 	mux.HandleFunc("/search", s.handleSearch)
+	mux.HandleFunc("/batch-read", s.handleBatchRead)
 	mux.HandleFunc("/hooks/", s.handleHook)
 	mux.HandleFunc("/events", s.handleEvents)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /commit /append /proxy /changes /search /events /hooks/{platform}")
+		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /batch-read /commit /append /proxy /changes /search /events /hooks/{platform}")
 	})
+
+	// Issue #19: version the API. Additive-only policy — new endpoints get
+	// new paths, existing params grow optional fields only.
+	handler := apiVersionHeader(mux)
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
@@ -1691,7 +1900,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
