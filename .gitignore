@@ -1,0 +1,20 @@
+# 真实密钥与令牌，绝不入仓
+.env
+*.env
+!.env.example
+token_hashes.txt
+token_hashes*.txt
+audit.log
+audit*.log
+
+# 编译产物
+agent-proxy
+agent-proxy.exe
+*.exe
+!gofmt.exe
+
+# 编辑器/系统
+.idea/
+.vscode/
+*.swp
+Thumbs.db

@@ -1,0 +1,137 @@
+# agent-proxy
+
+把 GitHub/Gitee 的密钥从 AI Agent 的上下文里抠出来。
+
+Agent 不该拿着密钥干活——它只需要知道"跟谁说要干什么"。
+
+```text
+Agent（手机 App / 沙箱）          你的服务器                GitHub / Gitee
+┌──────────────────┐      ┌──────────────────┐      ┌──────────────┐
+│ 只持有一个代理token │ ───▶ │ 持有全部真密钥      │ ───▶ │  REST API    │
+│ 看不到任何真密钥    │ ◀─── │ 注入密钥、转发、审计 │ ◀─── │              │
+└──────────────────┘      └──────────────────┘      └──────────────┘
+```
+
+## 为什么做这个
+
+现在 personal agent 的手机端 App 一茬接一茬，妥妥的野蛮生长期。我用下来发现一个共有的别扭：这些 App 大多有个 2核2G 的沙箱环境，能发 HTTP 请求，但没有持久化存储，也摸不到配置区——你想让它读写你的 GitHub/Gitee，就只能把 token 塞进它的记忆里。
+
+问题是，token 塞进记忆 = 塞进模型上下文。每调用一次就暴露一次，泄露概率是 `1-(1-p)^n`——调用越频繁越接近必然。而且真密钥哪怕只泄露一次，仓库就全丢了。
+
+行业里这叫 secret zero / 密钥引导问题。Vercel Connect、GitHub Actions OIDC 都在解决它，但找了一圈：
+
+- BlackVault 只代理大模型 API，不代理 GitHub/Gitee
+- aquaman-proxy、agent-vault-proxy 跑在本机，靠 UDS/loopback 通信——手机 App 连不上
+
+没有一个完美匹配"手机 Agent + 远程服务器 + GitHub/Gitee 全能力"的场景，所以自己写了一个。500 多行 Go，零第三方依赖，编译出来一个 10 MB 的单二进制。
+
+## 它怎么解决
+
+核心思路：**密钥不下发，只下发"能力"。**
+
+- Agent 只持有一个你自己签发的代理 token（权限仅限于调你这台服务器）
+- 服务器持有全部真密钥，收到请求后注入密钥、转发到 GitHub/Gitee、把结果原样返回
+- 真密钥从头到尾不进 Agent 的上下文——泄露面从"GitHub 账号"缩小到"一个可随时撤销的代理 token"
+
+### 四个端点
+
+| 端点 | 干什么 | 为谁设计 |
+|---|---|---|
+| `GET /read` | 读仓库文件，**服务端解码 base64 返回明文** | LLM 自己解 base64 很不可靠，长文件必翻车，所以在服务端解掉 |
+| `POST /commit` | 写文件：传明文内容，服务端自动 base64 编码、查 sha、判断新建/更新 | 不用让 Agent 懂 Contents API 的细节 |
+| `POST /proxy` | 通用转发：GitHub/Gitee 任意 method + path + params + body | 全能力覆盖：Issues、PR、Actions、Releases、Webhooks、GraphQL 都走这 |
+| `GET /health` | 健康检查（不暴露任何密钥信息） | 监控用 |
+
+## 快速开始
+
+### 1. 编译
+
+```bash
+go build -o agent-proxy main.go
+```
+
+### 2. 签发代理 token 并生成哈希
+
+```bash
+# 自己想一个足够长的 token，算哈希
+echo -n "your-long-random-token" | sha256sum
+# 输出写进 token_hashes.txt（每行一个，支持多个 token）
+```
+
+### 3. 配置并启动
+
+```bash
+cp .env.example .env
+# 编辑 .env：填 GITHUB_TOKEN / GITEE_TOKEN / TOKEN_HASH_FILE
+source .env && ./agent-proxy
+```
+
+### 4. 把能力接给 Agent
+
+编辑 [`AGENT_PROMPT.md`](AGENT_PROMPT.md)，替换里面的占位符（服务器地址、代理 token、Gitee 仓库），整段贴进 Agent 的记忆/文档区——这就是它的配置入口。
+
+完事之后问它一句"读一下你的记忆"，能正确调 `/read` 并复述内容，链路就通了。
+
+## 安全模型
+
+**代理层做的：**
+
+- 代理 token 只存 SHA-256 哈希，明文不落盘；改 token 文件 + `kill -HUP` 即时撤销，不用重启
+- 审计日志记录每次调用（时间 / token 前 8 位指纹 / method / path / 状态码 / 脱敏错误原因）——**不记明文 token，不记 body**
+- 上游传输错误经过 `sanitizeUpstreamErr` 脱敏：Gitee 的 access_token 在 URL query 里，Go 的网络错误信息会带完整 URL，直接回传等于把真密钥发给 Agent——这里剥掉了 URL 只留错误原因（实测确认 token 零出现）
+- 透传 `Link` / `X-RateLimit-*` 响应头，Agent 能翻页、能看剩余额度
+
+**代理层不做的（刻意）：**
+
+`/proxy` 不设操作白名单。我试过给每类操作设权限，结果就是 Agent 遇到没见过的操作就卡住，各种报错反而更烦。所以限制全部放在平台侧，配一次管所有 Agent：
+
+| 防线 | 做法 | 效果 |
+|---|---|---|
+| Fine-grained token | 只勾选需要的仓库，**不给 Administration 权限** | Agent 在授权仓库内随便操作，但删不掉仓库本身 |
+| 分支保护 | main 分支加保护规则 | Agent 能提 PR、改文件，不能直接 push 到 main |
+
+也就是说：Agent 在代理层感受到的是"全权限、无限制"，但平台侧兜底。"限制在平台，不在代理"。
+
+## 设计取舍
+
+几个想清楚才动手的点：
+
+- **为什么不是 MCP？** 理念一样（能力托管、密钥不落地），但 MCP 是 JSON-RPC 协议 + 工具发现，Muse/Today 这类手机 App 未必支持 MCP 连接。REST 版每个 Agent 都能用；以后想接桌面端 Agent，可以在外面再包一层 `/mcp`。
+- **为什么服务端解码 base64？** Contents API 返回的 `content` 是 base64，LLM 解码长文本极不可靠。读记忆是这个工具最核心的场景，必须保证 Agent 拿到的直接是明文。
+- **为什么 `/commit` 是整文件覆盖？** Contents API 的模型就是这样，简化 Agent 的认知负担。代价是提示词里必须写清楚"先读后合并再写回"，否则一次写回就把整份记忆抹了。
+
+## 配置参考
+
+见 [`.env.example`](.env.example)，全部环境变量：
+
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `TOKEN_HASH_FILE` | 代理 token 哈希文件（推荐，支持热撤销） | — |
+| `PROXY_TOKEN_HASHES` | 逗号分隔的哈希（没有文件时用） | — |
+| `GITHUB_TOKEN` / `GITEE_TOKEN` | 平台真密钥 | — |
+| `GITHUB_API_BASE` / `GITEE_API_BASE` | API 地址 | 官方地址 |
+| `LISTEN_ADDR` | 监听地址 | `:8080` |
+| `AUDIT_LOG` | 审计日志路径 | `./audit.log` |
+| `MAX_BODY_MB` | 请求体上限 | `10` |
+| `UPSTREAM_TIMEOUT_SEC` | 上游超时 | `30` |
+
+⚠️ `.env`、`token_hashes.txt`、`audit.log` 都不要进 git。
+
+## 路线图
+
+- [ ] 失败 webhook 通知（连续失败 / 陌生 token 时推消息）
+- [ ] 多 token 作用域（不同 Agent 不同权限，定点撤销）
+- [ ] MCP 层（官方 go-sdk，给桌面端 Agent 用）
+
+## 致谢
+
+设计上参考了这些项目的思路：
+
+- [BlackVault](https://github.com/venkat22022202/black-vault) — 代理 token 哈希存储、一键撤销、审计的范式
+- [aquaman-proxy](https://github.com/tech4242/aquaman) — "credentials never in agent memory" 的理念
+- [agent-vault-proxy](https://github.com/inflightsec/agent-vault-proxy) — 威胁模型与错误脱敏的思路
+- [awesome-agentic-patterns 的 local-first-credential-broker](https://github.com/rpatil524/awesome-agentic-patterns/blob/main/patterns/local-first-credential-broker.md) — 模式总结
+
+---
+
+MIT License · 作者 [Lumjiel](https://github.com/Lumjiel)
