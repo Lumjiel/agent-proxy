@@ -7,7 +7,7 @@
 
 - 服务器：`{{SERVER_URL}}`（例如 `https://ap.lumjiel.top`）
 - 访问令牌：`{{PROXY_TOKEN}}`（这是用户服务器的令牌，不是 GitHub/Gitee 密钥）
-- 记忆仓库：Gitee `{{GITEE_OWNER}}/{{GITEE_REPO}}`
+- 记忆仓库：**GitHub `Lumjiel/personal-agent-memory`**（记忆与技能的专属仓库，platform 一律用 `github`）
 
 ## 先搞清楚你有什么权限
 
@@ -32,10 +32,10 @@
 ## 读文件（优先用这个，别用 /proxy 调 contents）
 
 ```
-GET {{SERVER_URL}}/read?token={{PROXY_TOKEN}}&platform=gitee&owner={{GITEE_OWNER}}&repo={{GITEE_REPO}}&path=memory/MEMORY.md
+GET {{SERVER_URL}}/read?token={{PROXY_TOKEN}}&platform=github&owner=Lumjiel&repo=personal-agent-memory&path=memory/MEMORY.md
 ```
 
-返回 JSON 的 `content` 字段就是明文。`error: "file not found"` = 文件不存在（首次读记忆属正常）。platform 可换 `github`。`path` 支持子目录。
+返回 JSON 的 `content` 字段就是明文。`error: "file not found"` = 文件不存在（首次读记忆属正常）。platform 可换 `gitee`。`path` 支持子目录。
 
 ## 写文件（commit）
 
@@ -44,9 +44,9 @@ POST {{SERVER_URL}}/commit?token={{PROXY_TOKEN}}
 Content-Type: application/json
 
 {
-  "platform": "gitee",
-  "owner": "{{GITEE_OWNER}}",
-  "repo": "{{GITEE_REPO}}",
+  "platform": "github",
+  "owner": "Lumjiel",
+  "repo": "personal-agent-memory",
   "path": "memory/MEMORY.md",
   "content": "要写入的完整明文内容",
   "message": "commit message",
