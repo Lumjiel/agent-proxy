@@ -55,7 +55,7 @@ skills/
 3. 修改记忆 → 只读写涉及的那个主题文件，其他文件不要碰
 4. `memory/journal.md` 适合用 `/append` 追加日志（服务器保证追加不丢行），不要用它存需要修改的结构化记忆
 
-## 三类端点 + 四个增强端点
+## 端点总表
 
 | 端点 | 用途 |
 |---|---|
@@ -67,6 +67,8 @@ skills/
 | `GET /changes` | 某仓库自某时间点以来的 commit 列表（增量感知，GitHub/Gitee 都支持） |
 | `GET /search` | 文件树路径过滤 + 可选内容 grep（`content=1` 时 `count` = 内容命中数，`path_match_count` = 路径命中数） |
 | `GET /events` | 读取仓库 webhook 事件流（`?since=<游标id>&repo=<owner/repo>`），GitHub 平台已接入真实推送，不用再全量轮询 |
+| `POST /batch-commit` | 多文件提交：GitHub 原子单 commit（ref CAS 绝不覆盖）、Gitee 并发写标注 atomic:false |
+| `GET /metrics` | 运行时指标：按端点 p50/p95、proxy/upstream 拆账 |
 | `POST /batch-read` | 一次取多个文件：`{platform,owner,repo,ref?,paths[],include_content?,strict?}`，8 并发，省掉逐个 `/read` 的往返 |
 
 ## 往返合并表（同样的事，少花几倍时间）
@@ -152,7 +154,7 @@ method 支持 GET/POST/PUT/PATCH/DELETE；params 里数字、布尔会自动转�
 GET {{SERVER_URL}}/changes?token={{PROXY_TOKEN}}&platform=github&owner=Lumjiel&repo=personal-agent-memory&since=2026-12-05T00:00:00Z
 ```
 
-返回该时间之后的 commit 列表（sha / message / author / date）。用法：记下上次同步时间，之后轮询这个端点，有新 commit 才去拉变化的内容。仅支持 GitHub（Gitee API 没有 since 过滤，需要时用 /proxy 拉全部 commits 自行过滤）。
+返回该时间之后的 commit 列表（sha / message / author / date）。用法：记下上次同步时间，之后轮询这个端点，有新 commit 才去拉变化的内容。GitHub/Gitee 都支持（Gitee 是拉取后服务端过滤）。非法 since 会返回 400 + 原因。
 
 ## 检索 /search（不用拉整个仓库）
 
