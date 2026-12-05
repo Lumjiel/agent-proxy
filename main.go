@@ -41,6 +41,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,6 +57,13 @@ const (
 	defaultTimeoutSec = 30
 )
 
+type tokenScope string
+
+const (
+	scopeRO tokenScope = "ro" // read-only: /read /manifest /changes /search, GET /proxy
+	scopeRW tokenScope = "rw" // read-write: everything
+)
+
 type config struct {
 	GitHubToken  string
 	GiteeToken   string
@@ -69,7 +77,7 @@ type config struct {
 	TokenHashes  string
 	AuditMu      sync.Mutex
 	AuditFile    *os.File
-	TokenCache   map[string]struct{}
+	TokenCache   map[string]tokenScope
 	TokenCacheMu sync.RWMutex
 	HTTPClient   *http.Client
 }
@@ -112,7 +120,7 @@ func loadConfig() (*config, error) {
 		TokenFile:   strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
 		TokenHashes: strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
 		AuditFile:   af,
-		TokenCache:  make(map[string]struct{}),
+		TokenCache:  make(map[string]tokenScope),
 		HTTPClient:  &http.Client{Timeout: time.Duration(timeoutSec) * time.Second},
 	}
 	if err := c.reloadTokens(); err != nil {
@@ -127,28 +135,48 @@ func hashToken(t string) string {
 }
 
 func (c *config) reloadTokens() error {
-	set := make(map[string]struct{})
+	// Token file line format: "<sha256-hex>" or "<sha256-hex>:ro" or "<sha256-hex>:rw".
+	// Bare hash (legacy) defaults to rw.
+	parse := func(line string) (string, tokenScope, bool) {
+		h := strings.ToLower(strings.TrimSpace(line))
+		if h == "" || strings.HasPrefix(h, "#") {
+			return "", "", false
+		}
+		scope := scopeRW
+		if i := strings.LastIndex(h, ":"); i == 64 {
+			suffix := strings.ToLower(strings.TrimSpace(h[i+1:]))
+			if suffix != "ro" && suffix != "rw" {
+				return "", "", false
+			}
+			scope = tokenScope(suffix)
+			h = h[:i]
+		}
+		if len(h) != 64 {
+			return "", "", false
+		}
+		return h, scope, true
+	}
+	set := make(map[string]tokenScope)
 	if c.TokenFile != "" {
 		data, err := os.ReadFile(c.TokenFile)
 		if err != nil {
 			return fmt.Errorf("read TOKEN_HASH_FILE: %w", err)
 		}
 		for _, line := range strings.Split(string(data), "\n") {
-			h := strings.ToLower(strings.TrimSpace(line))
-			if h == "" || strings.HasPrefix(h, "#") {
-				continue
+			h, scope, ok := parse(line)
+			if ok {
+				set[h] = scope
+			} else if strings.TrimSpace(line) != "" {
+				return fmt.Errorf("invalid token hash line: %q", line)
 			}
-			if len(h) != 64 {
-				return fmt.Errorf("invalid sha256 hash in token file: %q", h)
-			}
-			set[h] = struct{}{}
 		}
 	} else if c.TokenHashes != "" {
-		for _, h := range strings.Split(c.TokenHashes, ",") {
-			h = strings.ToLower(strings.TrimSpace(h))
-			if h != "" {
-				set[h] = struct{}{}
+		for _, line := range strings.Split(c.TokenHashes, ",") {
+			h, scope, ok := parse(line)
+			if !ok {
+				return fmt.Errorf("invalid token hash: %q", line)
 			}
+			set[h] = scope
 		}
 	}
 	if len(set) == 0 {
@@ -160,17 +188,21 @@ func (c *config) reloadTokens() error {
 	return nil
 }
 
-func (c *config) tokenValid(token string) bool {
+func (c *config) tokenScopeOf(token string) (tokenScope, bool) {
 	h := hashToken(token)
 	c.TokenCacheMu.RLock()
-	_, ok := c.TokenCache[h]
+	scope, ok := c.TokenCache[h]
 	c.TokenCacheMu.RUnlock()
-	return ok
+	if !ok {
+		return "", false
+	}
+	return scope, true
 }
 
-func (c *config) audit(fp, platform, method, reqPath string, status int, note string) {
+func (c *config) audit(rid, fp, platform, method, reqPath string, status int, note string) {
 	rec := map[string]interface{}{
 		"ts":       time.Now().UTC().Format(time.RFC3339),
+		"rid":      rid,
 		"token_fp": fp,
 		"platform": platform,
 		"method":   method,
@@ -186,6 +218,11 @@ func (c *config) audit(fp, platform, method, reqPath string, status int, note st
 	c.AuditMu.Unlock()
 }
 
+func newRequestID() string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
 func fingerprint(token string) string {
 	h := hashToken(token)
 	if len(h) > 8 {
@@ -198,7 +235,7 @@ type server struct {
 	cfg *config
 }
 
-func (s *server) authenticate(r *http.Request) (string, bool) {
+func (s *server) authenticate(r *http.Request) (string, tokenScope, bool) {
 	token := ""
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(h), "bearer ") {
 		token = strings.TrimSpace(h[7:])
@@ -207,12 +244,13 @@ func (s *server) authenticate(r *http.Request) (string, bool) {
 		token = r.URL.Query().Get("token")
 	}
 	if token == "" {
-		return "", false
+		return "", "", false
 	}
-	if !s.cfg.tokenValid(token) {
-		return fingerprint(token), false
+	scope, ok := s.cfg.tokenScopeOf(token)
+	if !ok {
+		return fingerprint(token), "", false
 	}
-	return fingerprint(token), true
+	return fingerprint(token), scope, true
 }
 
 // handleRead fetches a single file from GitHub/Gitee and returns its content
@@ -222,10 +260,11 @@ func (s *server) authenticate(r *http.Request) (string, bool) {
 //
 //	GET /read?token=..&platform=gitee&owner=o&repo=r&path=p&branch=main
 func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
-	fp, ok := s.authenticate(r)
+	rid := newRequestID()
+	fp, _, ok := s.authenticate(r)
 	if !ok {
-		s.cfg.audit(fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	q := r.URL.Query()
@@ -278,12 +317,12 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.cfg.HTTPClient.Do(req)
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
-		s.cfg.audit(fp, platform, "GET", filePath, 502, safe)
+		s.cfg.audit(rid, fp, platform, "GET", filePath, 502, safe)
 		writeErr(w, http.StatusBadGateway, safe)
 		return
 	}
 	defer resp.Body.Close()
-	s.cfg.audit(fp, platform, "GET", filePath, resp.StatusCode, "read")
+	s.cfg.audit(rid, fp, platform, "GET", filePath, resp.StatusCode, "read")
 
 	if resp.StatusCode == http.StatusNotFound {
 		writeJSON(w, http.StatusNotFound, map[string]string{
@@ -306,7 +345,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && trimmed[0] == '[' {
-		s.cfg.audit(fp, platform, "GET", filePath, http.StatusNotFound, "gitee-array-missing-path")
+		s.cfg.audit(rid, fp, platform, "GET", filePath, http.StatusNotFound, "gitee-array-missing-path")
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error": "file not found", "path": filePath,
 		})
@@ -356,6 +395,39 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// writeErrID returns a structured error: message + request id so the caller
+// can correlate with audit logs without the operator grepping them.
+func writeErrID(w http.ResponseWriter, rid string, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "request_id": rid})
+}
+
+// ParamMap accepts numbers/booleans as well as strings in query params;
+// everything is coerced to string. Plain map[string]string would 400 on
+// {"page": 1} which trips up agents constantly.
+type ParamMap map[string]string
+
+func (p *ParamMap) UnmarshalJSON(b []byte) error {
+	raw := map[string]json.RawMessage{}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	m := map[string]string{}
+	for k, v := range raw {
+		s := strings.TrimSpace(string(v))
+		if strings.HasPrefix(s, "\"") {
+			var str string
+			if err := json.Unmarshal(v, &str); err != nil {
+				return fmt.Errorf("param %q: %w", k, err)
+			}
+			m[k] = str
+		} else {
+			m[k] = s // numbers, booleans: keep literal text
+		}
+	}
+	*p = m
+	return nil
+}
+
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":            "ok",
@@ -367,11 +439,11 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 type proxyRequest struct {
-	Platform string            `json:"platform"`
-	Method   string            `json:"method"`
-	Path     string            `json:"path"`
-	Params   map[string]string `json:"params"`
-	Body     interface{}       `json:"body"`
+	Platform string      `json:"platform"`
+	Method   string      `json:"method"`
+	Path     string      `json:"path"`
+	Params   ParamMap    `json:"params"`
+	Body     interface{} `json:"body"`
 }
 
 func (s *server) endpoint(platform string) (string, string, error) {
@@ -419,10 +491,11 @@ func sanitizeUpstreamErr(err error) string {
 }
 
 func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
-	fp, ok := s.authenticate(r)
+	rid := newRequestID()
+	fp, scope, ok := s.authenticate(r)
 	if !ok {
-		s.cfg.audit(fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
@@ -446,6 +519,11 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
 		method = http.MethodGet
+	}
+	if scope == scopeRO && method != http.MethodGet {
+		s.cfg.audit(rid, fp, req.Platform, method, req.Path, 403, "scope-denied")
+		writeErrID(w, rid, http.StatusForbidden, "token scope is read-only: GET only on /proxy (use an rw token for writes)")
+		return
 	}
 
 	u, err := url.Parse(base + req.Path)
@@ -490,12 +568,12 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.cfg.HTTPClient.Do(out)
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
-		s.cfg.audit(fp, req.Platform, method, req.Path, 502, safe)
+		s.cfg.audit(rid, fp, req.Platform, method, req.Path, 502, safe)
 		writeErr(w, http.StatusBadGateway, safe)
 		return
 	}
 	defer resp.Body.Close()
-	s.cfg.audit(fp, req.Platform, method, req.Path, resp.StatusCode, "")
+	s.cfg.audit(rid, fp, req.Platform, method, req.Path, resp.StatusCode, "")
 
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
@@ -510,13 +588,19 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 type commitRequest struct {
-	Platform string `json:"platform"`
-	Owner    string `json:"owner"`
-	Repo     string `json:"repo"`
-	Path     string `json:"path"`
-	Content  string `json:"content"`
-	Message  string `json:"message"`
-	Branch   string `json:"branch"`
+	Platform    string `json:"platform"`
+	Owner       string `json:"owner"`
+	Repo        string `json:"repo"`
+	Path        string `json:"path"`
+	Content     string `json:"content"`
+	Message     string `json:"message"`
+	Branch      string `json:"branch"`
+	ExpectedSha string `json:"expected_sha"` // optional optimistic lock
+}
+
+func mustJSON(v interface{}) []byte {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 func (s *server) getFileSHA(ctx context.Context, platform, owner, repo, filePath, branch, token string) (string, int, error) {
@@ -578,17 +662,18 @@ func (s *server) getFileSHA(ctx context.Context, platform, owner, repo, filePath
 }
 
 func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
-	fp, ok := s.authenticate(r)
+	rid := newRequestID()
+	fp, scope, ok := s.authenticate(r)
 	if !ok {
-		s.cfg.audit(fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	var req commitRequest
 	dec := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody))
 	if err := dec.Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
 	if req.Platform == "" {
@@ -598,24 +683,50 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		req.Branch = "main"
 	}
 	if req.Owner == "" || req.Repo == "" || req.Path == "" || req.Content == "" {
-		writeErr(w, http.StatusBadRequest, "owner, repo, path and content are required")
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo, path and content are required")
 		return
 	}
 	if req.Message == "" {
 		req.Message = "commit via agent-proxy"
 	}
-	base, token, err := s.endpoint(req.Platform)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	if scope != scopeRW {
+		s.cfg.audit(rid, fp, req.Platform, "POST", req.Path, 403, "scope-denied")
+		writeErrID(w, rid, http.StatusForbidden, "token scope is read-only: /commit needs an rw token")
 		return
 	}
 
-	sha, _, err := s.getFileSHA(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token)
+	status, body := s.doCommit(r.Context(), rid, fp, req)
+	s.cfg.audit(rid, fp, req.Platform, "COMMIT", req.Path, status, "")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// doCommit runs the create/update flow and returns (httpStatus, responseBody).
+// With req.ExpectedSha set it becomes an optimistic lock: if the file's
+// current sha differs, it returns 409 with the current sha so the caller can
+// re-read and merge instead of blindly overwriting.
+func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest) (int, []byte) {
+	base, token, err := s.endpoint(req.Platform)
+	if err != nil {
+		return http.StatusBadRequest, mustJSON(map[string]string{"error": err.Error(), "request_id": rid})
+	}
+
+	sha, _, err := s.getFileSHA(ctx, req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token)
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
-		s.cfg.audit(fp, req.Platform, "GET", req.Path, 502, safe)
-		writeErr(w, http.StatusBadGateway, safe)
-		return
+		return http.StatusBadGateway, mustJSON(map[string]string{
+			"error": safe, "request_id": rid,
+			"hint": "upstream unreachable while reading current sha; retry later",
+		})
+	}
+	if req.ExpectedSha != "" && sha != "" && req.ExpectedSha != sha {
+		return http.StatusConflict, mustJSON(map[string]string{
+			"error":       "sha conflict: file changed since you read it",
+			"request_id":  rid,
+			"current_sha": sha,
+			"hint":        "re-read the file, merge your change, retry with the new current_sha",
+		})
 	}
 
 	encoded := base64.StdEncoding.EncodeToString([]byte(req.Content))
@@ -654,13 +765,11 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return http.StatusInternalServerError, mustJSON(map[string]string{"error": err.Error(), "request_id": rid})
 	}
-	out, err := http.NewRequestWithContext(r.Context(), method, target, bytes.NewReader(bodyBytes))
+	out, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(bodyBytes))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return http.StatusInternalServerError, mustJSON(map[string]string{"error": err.Error(), "request_id": rid})
 	}
 	out.Header.Set("Content-Type", "application/json")
 	out.Header.Set("User-Agent", "agent-proxy/1.0")
@@ -672,18 +781,464 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.cfg.HTTPClient.Do(out)
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
-		s.cfg.audit(fp, req.Platform, method, req.Path, 502, "commit: "+safe)
-		writeErr(w, http.StatusBadGateway, safe)
+		return http.StatusBadGateway, mustJSON(map[string]string{
+			"error": safe, "request_id": rid, "hint": "upstream unreachable; retry later",
+		})
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	return resp.StatusCode, data
+}
+
+// pathLocks serializes /append calls on the same file path within this
+// instance, so read-append-write races cannot drop lines.
+var pathLocks sync.Map
+
+func lockPath(p string) func() {
+	v, _ := pathLocks.LoadOrStore(p, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	fp, scope, ok := s.authenticate(r)
+	if !ok {
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if scope != scopeRW {
+		writeErrID(w, rid, http.StatusForbidden, "token scope is read-only: /append needs an rw token")
+		return
+	}
+
+	var req struct {
+		commitRequest
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody)).Decode(&req); err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if req.Platform == "" {
+		req.Platform = "github"
+	}
+	if req.Branch == "" {
+		req.Branch = "main"
+	}
+	if req.Owner == "" || req.Repo == "" || req.Path == "" || req.Text == "" {
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo, path and text are required")
+		return
+	}
+	if req.Message == "" {
+		req.Message = "append via agent-proxy"
+	}
+
+	_, token, err := s.endpoint(req.Platform)
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	unlock := lockPath(fmt.Sprintf("%s|%s|%s|%s|%s", req.Platform, req.Owner, req.Repo, req.Branch, req.Path))
+	defer unlock()
+
+	// Read current content (missing file = empty string, then the commit
+	// inside doCommit creates it).
+	content := ""
+	sha, status, err := s.getFileSHA(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token)
+	if err != nil {
+		safe := sanitizeUpstreamErr(err)
+		writeErrID(w, rid, http.StatusBadGateway, safe)
+		return
+	}
+	if sha != "" && status != 404 {
+		base, _, _ := s.endpoint(req.Platform)
+		u := fmt.Sprintf("%s/repos/%s/%s/contents/%s", base,
+			url.PathEscape(req.Owner), url.PathEscape(req.Repo), escapeAPIPath(req.Path))
+		parsed, _ := url.Parse(u)
+		pq := parsed.Query()
+		if req.Platform == "gitee" {
+			pq.Set("access_token", token)
+		}
+		pq.Set("ref", req.Branch)
+		parsed.RawQuery = pq.Encode()
+		greq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
+		greq.Header.Set("User-Agent", "agent-proxy/1.0")
+		if req.Platform == "github" {
+			greq.Header.Set("Authorization", "Bearer "+token)
+			greq.Header.Set("Accept", "application/vnd.github+json")
+		}
+		gresp, err := s.cfg.HTTPClient.Do(greq)
+		if err != nil {
+			writeErrID(w, rid, http.StatusBadGateway, sanitizeUpstreamErr(err))
+			return
+		}
+		defer gresp.Body.Close()
+		if gresp.StatusCode/100 == 2 {
+			var info struct {
+				Content  string `json:"content"`
+				Encoding string `json:"encoding"`
+			}
+			if err := json.NewDecoder(gresp.Body).Decode(&info); err == nil && info.Encoding == "base64" {
+				if decoded, derr := base64.StdEncoding.DecodeString(
+					strings.NewReplacer("\n", "", "\r", "").Replace(info.Content)); derr == nil {
+					content = string(decoded)
+				}
+			}
+		}
+	}
+
+	newContent := content
+	if content != "" && !strings.HasSuffix(content, "\n") {
+		newContent += "\n"
+	}
+	newContent += req.Text
+
+	req2 := commitRequest{
+		Platform: req.Platform, Owner: req.Owner, Repo: req.Repo,
+		Path: req.Path, Content: newContent, Message: req.Message, Branch: req.Branch,
+		ExpectedSha: sha,
+	}
+	code, body := s.doCommit(r.Context(), rid, fp, req2)
+	s.cfg.audit(rid, fp, req.Platform, "APPEND", req.Path, code, "")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
+// handleManifest describes every capability so agents can discover them
+// instead of guessing from docs.
+func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"service": "agent-proxy",
+		"auth": map[string]interface{}{
+			"header": "Authorization: Bearer <token> (preferred)",
+			"query":  "?token=<token> (compat; token ends up in proxy logs)",
+			"scopes": map[string]string{
+				"ro": "read-only: /read /manifest /changes /search and GET /proxy",
+				"rw": "full access incl. /commit /append and non-GET /proxy",
+			},
+		},
+		"endpoints": map[string]interface{}{
+			"GET /health":   "liveness, no auth",
+			"GET /manifest": "this document, no auth required but token accepted",
+			"GET /read": map[string]interface{}{
+				"params": map[string]string{
+					"platform": "github|gitee (default gitee)",
+					"owner":    "string, required",
+					"repo":     "string, required",
+					"path":     "file path, required, supports subdirs",
+					"branch":   "default main",
+				},
+				"returns": "content as plain text (server decodes base64)",
+			},
+			"POST /commit": map[string]interface{}{
+				"body": map[string]string{
+					"platform":     "github|gitee (default gitee)",
+					"owner":        "string, required",
+					"repo":         "string, required",
+					"path":         "file path, required (whole-file overwrite)",
+					"content":      "plain text, required",
+					"message":      "commit message",
+					"branch":       "default main",
+					"expected_sha": "optional optimistic lock: 409 + current_sha on mismatch",
+				},
+			},
+			"POST /append": map[string]interface{}{
+				"body": map[string]string{
+					"platform": "github|gitee",
+					"owner":    "string, required",
+					"repo":     "string, required",
+					"path":     "file path, required",
+					"text":     "plain text appended as new line(s), required",
+					"message":  "commit message",
+					"branch":   "default main",
+				},
+				"note": "serialized per path; safe for log-style writes",
+			},
+			"POST /proxy": map[string]interface{}{
+				"body": map[string]string{
+					"platform": "github|gitee",
+					"method":   "GET/POST/PUT/PATCH/DELETE",
+					"path":     "starts with '/', no '..' allowed",
+					"params":   "query params; numbers/booleans auto-coerced to strings",
+					"body":     "upstream JSON body, omit for GET",
+				},
+			},
+			"GET /changes": map[string]interface{}{
+				"params": map[string]string{
+					"platform": "github only (gitee lacks a since filter)",
+					"owner":    "string, required",
+					"repo":     "string, required",
+					"since":    "RFC3339 timestamp, commits pushed after this",
+					"branch":   "default main",
+				},
+			},
+			"GET /search": map[string]interface{}{
+				"params": map[string]string{
+					"platform":    "github|gitee",
+					"owner":       "string, required",
+					"repo":        "string, required",
+					"q":           "substring matched against file paths (and content when content=1)",
+					"path_prefix": "optional path prefix filter",
+					"branch":      "default main",
+					"content":     "optional: 1 to grep file contents (max 10 files)",
+					"max":         "max path results (default 20)",
+				},
+			},
+		},
+		"limits": map[string]string{
+			"body":            fmt.Sprintf("%d MB", s.cfg.MaxBody/(1024*1024)),
+			"path":            "no '..', no scheme; upstream host is fixed per platform",
+			"upstream_errors": "returned with status code preserved + request_id + sanitized reason",
+		},
+	})
+}
+
+// handleChanges returns commits pushed after a timestamp — cheap incremental
+// sync instead of full comparisons. GitHub only (its API has a since filter).
+func (s *server) handleChanges(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	fp, _, ok := s.authenticate(r)
+	if !ok {
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	q := r.URL.Query()
+	platform := q.Get("platform")
+	if platform == "" {
+		platform = "github"
+	}
+	if platform != "github" {
+		writeErrID(w, rid, http.StatusBadRequest, "/changes supports platform=github only (gitee API has no since filter; use /proxy GET /repos/{o}/{r}/commits and filter client-side)")
+		return
+	}
+	owner, repo := q.Get("owner"), q.Get("repo")
+	since := q.Get("since")
+	branch := q.Get("branch")
+	if branch == "" {
+		branch = "main"
+	}
+	if owner == "" || repo == "" || since == "" {
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo and since (RFC3339) are required")
+		return
+	}
+	base, token, err := s.endpoint(platform)
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
+		return
+	}
+	target := fmt.Sprintf("%s/repos/%s/%s/commits?sha=%s&since=%s",
+		base, url.PathEscape(owner), url.PathEscape(repo), url.QueryEscape(branch), url.QueryEscape(since))
+	req2, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+	req2.Header.Set("User-Agent", "agent-proxy/1.0")
+	req2.Header.Set("Authorization", "Bearer "+token)
+	req2.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := s.cfg.HTTPClient.Do(req2)
+	if err != nil {
+		s.cfg.audit(rid, fp, platform, "GET", "/changes", 502, sanitizeUpstreamErr(err))
+		writeErrID(w, rid, http.StatusBadGateway, sanitizeUpstreamErr(err))
 		return
 	}
 	defer resp.Body.Close()
-	s.cfg.audit(fp, req.Platform, method, req.Path, resp.StatusCode, "commit")
-
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	s.cfg.audit(rid, fp, platform, "GET", "/changes", resp.StatusCode, "")
+	var commits []struct {
+		SHA    string `json:"sha"`
+		Commit struct {
+			Message string `json:"message"`
+			Author  struct {
+				Name string    `json:"name"`
+				Date time.Time `json:"date"`
+			} `json:"author"`
+		} `json:"commit"`
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	if resp.StatusCode/100 != 2 {
+		writeErrID(w, rid, resp.StatusCode, "upstream: "+string(body))
+		return
+	}
+	if err := json.Unmarshal(body, &commits); err != nil {
+		writeErrID(w, rid, http.StatusBadGateway, "bad upstream response: "+err.Error())
+		return
+	}
+	out := make([]map[string]interface{}, 0, len(commits))
+	for _, c := range commits {
+		msg := c.Commit.Message
+		if i := strings.IndexByte(msg, '\n'); i >= 0 {
+			msg = msg[:i]
+		}
+		out = append(out, map[string]interface{}{
+			"sha": c.SHA[:min(len(c.SHA), 10)], "message": msg,
+			"author": c.Commit.Author.Name, "date": c.Commit.Author.Date,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"since": since, "branch": branch, "count": len(out), "commits": out,
+	})
+}
+
+// handleSearch lists files matching a path substring / prefix, optionally
+// grepping their contents. Cheap tree walk, no vector database.
+func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	rid := newRequestID()
+	fp, _, ok := s.authenticate(r)
+	if !ok {
+		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
+		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	qp := r.URL.Query()
+	platform := qp.Get("platform")
+	if platform == "" {
+		platform = "github"
+	}
+	owner, repo, query := qp.Get("owner"), qp.Get("repo"), qp.Get("q")
+	prefix := qp.Get("path_prefix")
+	branch := qp.Get("branch")
+	if branch == "" {
+		branch = "main"
+	}
+	wantContent := qp.Get("content") == "1"
+	maxResults := 20
+	if n, err := strconv.Atoi(qp.Get("max")); err == nil && n > 0 && n <= 200 {
+		maxResults = n
+	}
+	if owner == "" || repo == "" || (query == "" && prefix == "") {
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo and q or path_prefix are required")
+		return
+	}
+	base, token, err := s.endpoint(platform)
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, err.Error())
+		return
+	}
+	treeTarget := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1",
+		base, url.PathEscape(owner), url.PathEscape(repo), url.QueryEscape(branch))
+	req2, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, treeTarget, nil)
+	req2.Header.Set("User-Agent", "agent-proxy/1.0")
+	if platform == "github" {
+		req2.Header.Set("Authorization", "Bearer "+token)
+		req2.Header.Set("Accept", "application/vnd.github+json")
+	}
+	resp, err := s.cfg.HTTPClient.Do(req2)
+	if err != nil {
+		writeErrID(w, rid, http.StatusBadGateway, sanitizeUpstreamErr(err))
+		return
+	}
+	defer resp.Body.Close()
+	var tree struct {
+		Tree []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+			Size int    `json:"size"`
+		} `json:"tree"`
+		Truncated bool `json:"truncated"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, s.cfg.MaxBody)).Decode(&tree); err != nil {
+		writeErrID(w, rid, http.StatusBadGateway, "bad upstream response: "+err.Error())
+		return
+	}
+	s.cfg.audit(rid, fp, platform, "GET", "/search", resp.StatusCode, "")
+	ql := strings.ToLower(query)
+	var paths []map[string]interface{}
+	for _, e := range tree.Tree {
+		if e.Type != "blob" {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(e.Path, prefix) {
+			continue
+		}
+		if query != "" && !strings.Contains(strings.ToLower(e.Path), ql) {
+			continue
+		}
+		paths = append(paths, map[string]interface{}{"path": e.Path, "size": e.Size})
+		if len(paths) >= maxResults {
+			break
+		}
+	}
+	result := map[string]interface{}{
+		"count": len(paths), "paths": paths, "truncated_tree": tree.Truncated,
+	}
+	if wantContent && query != "" {
+		// If no path matched the keyword, fall back to grepping all small
+		// blobs — path match and content match are independent signals.
+		if len(paths) == 0 {
+			for _, e := range tree.Tree {
+				if e.Type == "blob" && e.Size <= 512*1024 {
+					paths = append(paths, map[string]interface{}{"path": e.Path, "size": e.Size})
+					if len(paths) >= maxResults {
+						break
+					}
+				}
+			}
+		}
+		type hit struct {
+			Path  string   `json:"path"`
+			Lines []string `json:"lines"`
+		}
+		hits := []hit{}
+		fetched := 0
+		for _, p := range paths {
+			if fetched >= 10 {
+				break
+			}
+			if p["size"].(int) > 512*1024 {
+				continue
+			}
+			fetched++
+			u := fmt.Sprintf("%s/repos/%s/%s/contents/%s", base,
+				url.PathEscape(owner), url.PathEscape(repo), escapeAPIPath(p["path"].(string)))
+			parsed, _ := url.Parse(u)
+			pq := parsed.Query()
+			if platform == "gitee" {
+				pq.Set("access_token", token)
+			}
+			pq.Set("ref", branch)
+			parsed.RawQuery = pq.Encode()
+			cReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
+			cReq.Header.Set("User-Agent", "agent-proxy/1.0")
+			if platform == "github" {
+				cReq.Header.Set("Authorization", "Bearer "+token)
+				cReq.Header.Set("Accept", "application/vnd.github+json")
+			}
+			cResp, err := s.cfg.HTTPClient.Do(cReq)
+			if err != nil {
+				continue
+			}
+			var info struct {
+				Content  string `json:"content"`
+				Encoding string `json:"encoding"`
+			}
+			err = json.NewDecoder(cResp.Body).Decode(&info)
+			cResp.Body.Close()
+			if err != nil || info.Encoding != "base64" {
+				continue
+			}
+			plain, derr := base64.StdEncoding.DecodeString(
+				strings.NewReplacer("\n", "", "\r", "").Replace(info.Content))
+			if derr != nil {
+				continue
+			}
+			lines := []string{}
+			for _, line := range strings.Split(string(plain), "\n") {
+				if strings.Contains(strings.ToLower(line), ql) {
+					lines = append(lines, strings.TrimSpace(line))
+					if len(lines) >= 3 {
+						break
+					}
+				}
+			}
+			if len(lines) > 0 {
+				hits = append(hits, hit{Path: p["path"].(string), Lines: lines})
+			}
+		}
+		result["content_hits"] = hits
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func main() {
@@ -697,11 +1252,15 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/manifest", s.handleManifest)
 	mux.HandleFunc("/proxy", s.handleProxy)
 	mux.HandleFunc("/commit", s.handleCommit)
+	mux.HandleFunc("/append", s.handleAppend)
 	mux.HandleFunc("/read", s.handleRead)
+	mux.HandleFunc("/changes", s.handleChanges)
+	mux.HandleFunc("/search", s.handleSearch)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "use /health, /read, /proxy or /commit")
+		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /commit /append /proxy /changes /search")
 	})
 
 	ch := make(chan os.Signal, 1)
