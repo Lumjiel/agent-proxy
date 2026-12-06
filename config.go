@@ -19,10 +19,13 @@ import (
 const (
 	defaultGitHubBase = "https://api.github.com"
 	defaultGiteeBase  = "https://gitee.com/api/v5"
-	defaultListen     = ":8080"
-	defaultAudit      = "./audit.log"
-	defaultMaxMB      = 10
-	defaultTimeoutSec = 30
+	// git's smart-HTTP protocol lives on the web hosts, not the API hosts.
+	defaultGitHubGitBase = "https://github.com"
+	defaultGiteeGitBase  = "https://gitee.com"
+	defaultListen        = ":8080"
+	defaultAudit         = "./audit.log"
+	defaultMaxMB         = 10
+	defaultTimeoutSec    = 30
 )
 
 type tokenScope string
@@ -43,6 +46,18 @@ type config struct {
 	TokenCache   map[string]tokenScope
 	TokenCacheMu sync.RWMutex
 	HTTPClient   *http.Client
+
+	// Git smart-HTTP relay: this server acts as the agent's git remote.
+	GitHubGitBase string
+	GiteeGitBase  string
+	GiteeUsername string // optional override of the account lookup
+
+	giteeUserMu sync.Mutex
+	giteeUser   string // resolved lazily, cached only on success
+
+	// Same pooled transport as HTTPClient but without the overall deadline:
+	// packfiles stream for as long as they take.
+	GitClient *http.Client
 
 	// Webhook receiver state (issue #11)
 	GitHubWebhookSecret string
@@ -177,6 +192,10 @@ func loadConfig() (*config, error) {
 		},
 	}
 	c.githubProxyURL = githubProxy
+	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", defaultGitHubGitBase), "/")
+	c.GiteeGitBase = strings.TrimRight(envOr("GITEE_GIT_BASE", defaultGiteeGitBase), "/")
+	c.GiteeUsername = strings.TrimSpace(os.Getenv("GITEE_USERNAME"))
+	c.GitClient = &http.Client{Transport: c.HTTPClient.Transport}
 	c.PubKeys = newPubKeyStore(envOr("PUB_KEYS_FILE", "/opt/agent-proxy/pub_keys.txt"))
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
@@ -320,6 +339,9 @@ func (c *config) audit(rid, fp, platform, method, reqPath string, status int, no
 		rec["note"] = note
 	}
 	b, _ := json.Marshal(rec)
+	if c.AuditFile == nil {
+		return
+	}
 	c.AuditMu.Lock()
 	_, _ = c.AuditFile.Write(append(b, '\n'))
 	c.AuditMu.Unlock()

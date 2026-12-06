@@ -17,7 +17,23 @@ GET {{SERVER_URL}}/about?token={{PROXY_TOKEN}}
 
 ## 认证
 
-优先用请求头 `Authorization: Bearer <令牌>`；设置不了自定义头才退回 `?token=<令牌>`。
+优先用请求头 `Authorization: Bearer <令牌>`；设置不了自定义头才退回 `?token=<令牌>`（git 除外，见下）。
+
+## 操作代码仓库：直接用 git
+
+你的沙箱里有 git，不需要学任何专门的接口。把令牌当密码放进远程地址即可（`{{SERVER_HOST}}` 是服务器地址去掉 `https://`）：
+
+```
+git clone https://{{PROXY_TOKEN}}@{{SERVER_HOST}}/git/github/<owner>/<repo>.git
+git clone https://{{PROXY_TOKEN}}@{{SERVER_HOST}}/git/gitee/<owner>/<repo>.git
+```
+
+之后就是普通的 `git pull` / `git switch -c` / `git add` / `git commit` / `git push`。
+
+- 多个文件的改动放进**一个提交**一次推送；推送被拒就先 `git pull`
+- 快速看一眼可以加 `--depth 1`
+- **不要**把令牌写成 `?token=`（会被拒绝）
+- 开 PR 不属于 git 协议，用 `POST /proxy`（GitHub：`POST /repos/<owner>/<repo>/pulls`）
 
 ## 如果某个环境完全拿不到令牌
 

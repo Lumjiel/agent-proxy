@@ -34,15 +34,17 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		"api":     "1",
 		"auth": map[string]interface{}{
 			"header": "Authorization: Bearer <token> (preferred)",
-			"query":  "?token=<token> (compat; token ends up in proxy logs)",
+			"basic":  "git sends the token as the HTTP password: git clone https://<token>@<server>/git/github/<owner>/<repo>.git (the username is ignored)",
+			"query":  "?token=<token> (compat; token ends up in proxy logs; refused on /git)",
 			"scopes": map[string]string{
-				"ro": "read-only: /read /manifest /changes /search /events and GET /proxy",
-				"rw": "full access incl. /commit /append and non-GET /proxy",
+				"ro": "read-only: /read /manifest /changes /search /events, GET /proxy, and git clone/fetch/pull (/git)",
+				"rw": "full access incl. /commit /append, non-GET /proxy and git push",
 			},
 			"issuance": "operator hashes tokens offline: echo -n <token> | sha256sum; token_hashes.txt line format '<hash>' (rw) or '<hash>:ro' / '<hash>:rw'; edit + kill -HUP to hot-reload",
 			"denied":   "writes with an ro token return 403 {\"error\":..., \"scope\":\"ro\", \"request_id\":...}",
 		},
 		"endpoints": map[string]interface{}{
+			"GET+POST /git/{github|gitee}/{owner}/{repo}.git/…": "git remote: clone / fetch / pull / push with plain git. The proxy token is the HTTP password, the platform credential is injected here, packfiles are relayed byte for byte (smart HTTP: info/refs, git-upload-pack, git-receive-pack). ro tokens fetch only; rw tokens push too — force-push and branch deletion are allowed, the platform's own rules are the only limit. Upstream rejecting the server's credential is reported as 502 (not 401). A token in the query string is refused (400).",
 			"GET /health": "liveness, no auth; includes token_scopes {ro:n,rw:n} and hooks_ready",
 			"GET /pub/c/<key>/<repo>[/<ref>].tar.gz[?prefix=subdir]": "capability-URL download — NO proxy token needed; the unguessable key IS the credential (SHA-256 in pub_keys.txt). The key authorizes; repo/ref named per request; boundary = GitHub token visibility (all account private repos), optionally narrowed by key owner/repo (403 otherwise). GET only (405); invalid key / missing repo 404. Streams GitHub tarball rebuilt in memory with X-Commit-Sha + .install-manifest.json (commit, generated_at, files[] sha256+size). Revoke: delete key line + SIGHUP.",
 			"GET /about":    "full operating guide in one call (rules, memory layout, endpoint quick-ref, error table, live config) — call at session start instead of keeping a long prompt; token required, no token values returned",

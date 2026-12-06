@@ -49,6 +49,17 @@ func (s *server) authenticate(r *http.Request) (string, tokenScope, bool) {
 		token = strings.TrimSpace(h[7:])
 	}
 	if token == "" {
+		// git sends "user:password"; the password is the proxy token (a URL of
+		// the form https://<token>@host sends it as the username instead).
+		if u, p, ok := r.BasicAuth(); ok {
+			if p != "" {
+				token = p
+			} else {
+				token = u
+			}
+		}
+	}
+	if token == "" {
 		token = r.URL.Query().Get("token")
 	}
 	if token == "" {

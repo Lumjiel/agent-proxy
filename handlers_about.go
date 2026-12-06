@@ -44,6 +44,15 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"Test probes go ONLY in memory/_probe/ of the memory repo; delete them when done. Never create test files in code repos.",
 		},
 
+		// The git block is the primary way to work on a repository: agents
+		// already know git, and clone/branch/commit/push need no API manual.
+		"git": map[string]string{
+			"clone": "git clone https://<token>@<server>/git/{github|gitee}/{owner>/<repo>.git   (the token is the password; never put it in the query string)",
+			"how":   "plain git afterwards: pull, branch, add, commit, push. Several files in one commit arrive atomically; a rejected push just means pull first.",
+			"tip":   "add --depth 1 for a quick look; an rw token is needed to push, an ro token can only clone/fetch/pull",
+			"push":  "force-push and branch deletion are not filtered here — the platform's branch protection is the only limit",
+		},
+
 		"identity": map[string]interface{}{
 			"memory_repo":  "GitHub Lumjiel/personal-agent-memory (private) — long-term memory AND skills live here; read/write with platform=github",
 			"memory_entry": "memory/INDEX.md — read this at session start, then only the topic files relevant to the task",
@@ -56,6 +65,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		},
 
 		"endpoints": map[string]string{
+			"git (primary)":      "clone/fetch/pull/push a whole repository with plain git — see the git block below",
 			"GET /about":         "this document — call once at session start; no long prompt needed in memory",
 			"GET /manifest":      "full endpoint + parameter schemas when you need exact field names",
 			"GET /read":          "read a file as plaintext (server decodes base64). ?sha=1 returns the real sha for optimistic locking. Default raw on GitHub is leaner but returns empty sha.",
