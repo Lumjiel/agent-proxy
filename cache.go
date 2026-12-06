@@ -34,10 +34,6 @@ func shaKey(platform, owner, repo, branch, path string) string {
 	return strings.Join([]string{platform, owner, repo, branch, path}, "|")
 }
 
-func repoKeyPrefix(platform, owner, repo string) string {
-	return strings.Join([]string{platform, owner, repo, ""}, "|")
-}
-
 func (c *shaCache) get(key string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -83,11 +79,15 @@ func (c *shaCache) invalidate(key string) {
 	}
 }
 
-func (c *shaCache) invalidatePrefix(prefix string) {
+// invalidateRepo drops every cached sha of a repository. Owner and repo are
+// compared without regard to case: the platforms are case-insensitive about
+// them, and a push through /git may spell them differently from a /commit.
+func (c *shaCache) invalidateRepo(platform, owner, repo string) {
+	prefix := strings.ToLower(platform + "|" + owner + "|" + repo + "|")
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k, el := range c.m {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(strings.ToLower(k), prefix) {
 			c.order.Remove(el)
 			delete(c.m, k)
 		}

@@ -167,7 +167,9 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	sha := ""
 	if fsha, _, plain, status, ferr := s.fetchFile(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token, false); ferr != nil {
 		if status != http.StatusNotFound {
-			writeErrID(w, rid, http.StatusBadGateway, ferr.Error())
+			// The fetch status is the honest answer (403, 413, 502...), not
+			// a blanket "bad gateway".
+			writeErrID(w, rid, status, ferr.Error())
 			return
 		}
 	} else {

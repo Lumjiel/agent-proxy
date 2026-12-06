@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ type alert struct {
 	Refs    []alertRef `json:"refs,omitempty"`
 	TokenFP string     `json:"token_fp,omitempty"`
 	Source  string     `json:"source,omitempty"`
+	Verdict string     `json:"verdict,omitempty"` // push only: accepted | rejected | partial | unknown
 
 	key string // cooldown identity, never sent
 }
@@ -142,27 +144,56 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// pushAlert describes an accepted push for the operator.
-func pushAlert(r *http.Request, fp, platform, owner, repo string, refs []alertRef) alert {
+// pushAlert describes a push for the operator: what the client asked to
+// change and, when the platform's report was seen, what the platform decided.
+func pushAlert(r *http.Request, fp, platform, owner, repo string, refs []alertRef, rep *pushReport, complete bool) alert {
 	a := alert{Event: "push", Repo: owner + "/" + repo, Refs: refs, TokenFP: fp, Source: clientIP(r)}
-	a.Text = fmt.Sprintf("push accepted: %s/%s on %s by token %s", owner, repo, platform, fp)
-	parts := make([]string, 0, len(refs))
-	// Creates and deletes are what the operator must not miss, so they get
-	// their own cooldown identity; a run of plain updates collapses into one.
-	var notable []string
+	accepted, refused, unseen := 0, 0, 0
+	var parts, notable []string
 	for _, ref := range refs {
-		parts = append(parts, ref.Ref+" ("+ref.Action+")")
+		state, reason, known := rep.verdict(ref.Ref)
+		word := "verdict not seen"
+		if known {
+			if state == "ok" {
+				accepted++
+				word = "accepted"
+			} else {
+				refused++
+				word = "REFUSED: " + reason
+			}
+		} else {
+			unseen++
+		}
+		parts = append(parts, ref.Ref+" ("+ref.Action+", "+word+")")
 		if ref.Action != "update" {
 			notable = append(notable, ref.Action)
+		}
+	}
+	switch {
+	case len(refs) > 0 && refused == 0 && unseen == 0:
+		a.Verdict = "accepted"
+		a.Text = fmt.Sprintf("push accepted: %s/%s on %s by token %s", owner, repo, platform, fp)
+	case refused > 0 && accepted == 0 && unseen == 0:
+		a.Verdict = "rejected"
+		a.Text = fmt.Sprintf("push REFUSED by the platform: %s/%s on %s by token %s", owner, repo, platform, fp)
+	case refused > 0 || accepted > 0:
+		a.Verdict = "partial"
+		a.Text = fmt.Sprintf("push partly accepted: %s/%s on %s by token %s", owner, repo, platform, fp)
+	default:
+		a.Verdict = "unknown"
+		a.Text = fmt.Sprintf("push finished, platform verdict not seen: %s/%s on %s by token %s", owner, repo, platform, fp)
+		if !complete {
+			a.Text += " (the client went away before the platform reported)"
 		}
 	}
 	if len(parts) > 0 {
 		a.Text += " — " + strings.Join(parts, ", ")
 	}
-	if len(notable) == 0 {
-		notable = []string{"update"}
-	}
-	a.key = "push|" + platform + "|" + a.Repo + "|" + strings.Join(notable, ",")
+	// Creates, deletes and refusals are what the operator must not miss, so
+	// each verdict gets its own cooldown identity; a run of identical updates
+	// collapses into one.
+	sort.Strings(notable)
+	a.key = "push|" + platform + "|" + a.Repo + "|" + a.Verdict + "|" + strings.Join(notable, ",")
 	return a
 }
 

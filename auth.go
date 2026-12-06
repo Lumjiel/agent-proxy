@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	scopeRO tokenScope = "ro" // read-only: /read /manifest /changes /search, GET /proxy
-	scopeRW tokenScope = "rw" // read-write: everything
+	scopeRO tokenScope = "ro" // read-only: /read /batch-read /manifest, GET /proxy, git fetch
+	scopeRW tokenScope = "rw" // read-write: everything, git push included
 )
 
 func newRequestID() string {
@@ -22,11 +22,11 @@ func newRequestID() string {
 }
 
 // apiVersionHeader stamps every response with the API version (issue #19).
-// Compatibility policy: additive only — never rename/remove fields, new
-// endpoints get new paths, new params must be optional.
+// Policy: additive changes keep the number; removing or renaming an endpoint
+// or a field bumps it. 2 = the endpoints that re-implemented git were removed.
 func apiVersionHeader(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Agent-Proxy-Api", "1")
+		w.Header().Set("X-Agent-Proxy-Api", "2")
 		w.Header().Set("X-Agent-Proxy-Version", version)
 		next.ServeHTTP(w, r)
 	})

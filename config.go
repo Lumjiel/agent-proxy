@@ -52,8 +52,11 @@ type config struct {
 	GiteeGitBase  string
 	GiteeUsername string // optional override of the account lookup
 
-	giteeUserMu sync.Mutex
-	giteeUser   string // resolved lazily, cached only on success
+	giteeUserMu     sync.Mutex
+	giteeUser       string // resolved lazily, kept until the platform refuses it
+	giteeUserErr    error  // the last failed lookup, held for GiteeUserRetry
+	giteeUserFailed time.Time
+	GiteeUserRetry  time.Duration // how long a failed lookup is not retried
 
 	// Same pooled transport as HTTPClient but without the overall deadline:
 	// packfiles stream for as long as they take.
@@ -191,7 +194,13 @@ func loadConfig() (*config, error) {
 	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", defaultGitHubGitBase), "/")
 	c.GiteeGitBase = strings.TrimRight(envOr("GITEE_GIT_BASE", defaultGiteeGitBase), "/")
 	c.GiteeUsername = strings.TrimSpace(os.Getenv("GITEE_USERNAME"))
-	c.GitClient = &http.Client{Transport: defaultRetryRT(gitTransport)}
+	c.GiteeUserRetry = 30 * time.Second
+	// Redirects are handed to the client, never followed here: the client has
+	// no credential for another host, and a 301 on a POST would drop its body.
+	c.GitClient = &http.Client{
+		Transport:     defaultRetryRT(gitTransport),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
 	}

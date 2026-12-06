@@ -29,7 +29,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"service": "agent-proxy",
-		"api":     "1",
+		"api":     "2",
 		"auth": map[string]interface{}{
 			"header": "Authorization: Bearer <token> (preferred)",
 			"basic":  "git sends the token as the HTTP password: git clone https://<token>@<server>/git/github/<owner>/<repo>.git (the username is ignored)",

@@ -187,8 +187,10 @@ func TestPushThroughTheRelayDropsCachedShasOfThatRepo(t *testing.T) {
 	cfg.GitHubToken, cfg.GitHubGitBase = "gh-real-token", up.srv.URL
 	p := newTestProxy(t, cfg)
 	pushed := shaKey("github", "acme", "demo", "main", "notes.md")
+	oddCase := shaKey("GitHub", "Acme", "Demo", "main", "notes.md") // /git and /commit may spell the repo differently
 	other := shaKey("github", "acme", "other", "main", "notes.md")
 	cfg.SHA.put(pushed, "stale")
+	cfg.SHA.put(oddCase, "stale")
 	cfg.SHA.put(other, "kept")
 	url := p.URL + "/git/github/acme/demo.git/git-receive-pack"
 
@@ -202,6 +204,9 @@ func TestPushThroughTheRelayDropsCachedShasOfThatRepo(t *testing.T) {
 	doReq(t, http.MethodPost, url, rwHeader, []byte("0000"))
 	if _, ok := cfg.SHA.get(pushed); ok {
 		t.Errorf("a successful push should drop the cached shas of that repo")
+	}
+	if _, ok := cfg.SHA.get(oddCase); ok {
+		t.Errorf("the same repo spelled with different case must be dropped too")
 	}
 	if _, ok := cfg.SHA.get(other); !ok {
 		t.Errorf("other repositories must keep their cached shas")

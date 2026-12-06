@@ -15,8 +15,8 @@ func TestHealthAndHeadersReportTheVersion(t *testing.T) {
 	if got := resp.Header.Get("X-Agent-Proxy-Version"); got != version {
 		t.Errorf("X-Agent-Proxy-Version = %q, want %q", got, version)
 	}
-	if got := resp.Header.Get("X-Agent-Proxy-Api"); got != "1" {
-		t.Errorf("X-Agent-Proxy-Api = %q, want 1", got)
+	if got := resp.Header.Get("X-Agent-Proxy-Api"); got != "2" {
+		t.Errorf("X-Agent-Proxy-Api = %q, want 2 (endpoints were removed, so the major version moved)", got)
 	}
 	var h struct {
 		Status  string `json:"status"`
