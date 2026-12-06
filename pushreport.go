@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -123,4 +124,35 @@ func (p *pushReport) verdict(ref string) (state, reason string, known bool) {
 		return "ok", "", true
 	}
 	return "ng", v, true
+}
+
+// verdictCount is how many refs the report said something about.
+func (p *pushReport) verdictCount() int {
+	if p == nil {
+		return 0
+	}
+	return len(p.verdicts)
+}
+
+// unrequestedVerdicts lists, sorted, the refs the platform reported on that
+// were not among the requested ones.
+func (p *pushReport) unrequestedVerdicts(refs []alertRef) []string {
+	if p == nil {
+		return nil
+	}
+	var extra []string
+	for ref := range p.verdicts {
+		asked := false
+		for _, r := range refs {
+			if r.Ref == ref {
+				asked = true
+				break
+			}
+		}
+		if !asked {
+			extra = append(extra, ref)
+		}
+	}
+	sort.Strings(extra)
+	return extra
 }

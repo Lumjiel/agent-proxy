@@ -89,7 +89,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"403": "scope or permission short — read error/scope fields, report to user",
 			"404": "not found — normal for reads; writes auto-create the file",
 			"409": "expected_sha conflict — /read?sha=1 again, merge, retry with new sha (never overwrite); on a git push: pull first",
-			"429": "rate limited — wait retry_after_ms, don't hammer",
+			"429": "rate limited — by the platform (honor its Retry-After / X-RateLimit-Reset), or by this server because too many git requests of yours are in flight (retry after a moment)",
 			"413": "file above the proxy body limit — fetch it with git instead",
 			"5xx": "upstream failure — GETs are auto-retried once server-side; if it persists read the hint in the body",
 		},
