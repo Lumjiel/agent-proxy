@@ -51,8 +51,13 @@ func testConfig(t *testing.T, tokens map[string]string) *config {
 		BatchCnc:      8,
 		HTTPClient:    &http.Client{Transport: tr, Timeout: 15 * time.Second},
 		AuditFile:     audit,
+		AuditLog:      audit.Name(),
 	}
-	c.GitClient = &http.Client{Transport: tr}
+	// Same redirect policy as production: the relay hands redirects back.
+	c.GitClient = &http.Client{
+		Transport:     tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	return c
 }
 
@@ -76,6 +81,7 @@ type fakeGitHost struct {
 	status int // 401 = a platform rejecting the relayed credential
 	mu     sync.Mutex
 	calls  []gitCall
+	reply  func(body []byte) []byte // custom receive-pack reply; nil = "everything accepted"
 }
 
 func newFakeGitHost(t *testing.T, status int) *fakeGitHost {
@@ -89,10 +95,26 @@ func newFakeGitHost(t *testing.T, status int) *fakeGitHost {
 			cenc: r.Header.Get("Content-Encoding"), ctype: r.Header.Get("Content-Type"),
 			body: body,
 		})
+		st := f.status
 		f.mu.Unlock()
-		if status == http.StatusUnauthorized {
+		if st == http.StatusUnauthorized {
 			w.Header().Set("WWW-Authenticate", `Basic realm="platform"`)
-			http.Error(w, "Bad credentials", status)
+			http.Error(w, "Bad credentials", st)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
+			// HTTP 200 whatever the platform decided: the verdict is in the body.
+			w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+			w.WriteHeader(http.StatusOK)
+			if f.reply != nil {
+				_, _ = w.Write(f.reply(body))
+				return
+			}
+			lines := []string{"unpack ok"}
+			for _, ref := range requestedRefs(body) {
+				lines = append(lines, "ok "+ref)
+			}
+			_, _ = w.Write(pushStatusReport(false, lines...))
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
@@ -102,6 +124,12 @@ func newFakeGitHost(t *testing.T, status int) *fakeGitHost {
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+func (f *fakeGitHost) setStatus(st int) {
+	f.mu.Lock()
+	f.status = st
+	f.mu.Unlock()
 }
 
 func (f *fakeGitHost) count() int {
