@@ -17,6 +17,10 @@
 //   AUDIT_LOG        default ./audit.log
 //   MAX_BODY_MB      default 10
 //   UPSTREAM_TIMEOUT_SEC  default 30
+//   GITHUB_GIT_BASE  git host for the /git relay, default https://github.com
+//   GITEE_GIT_BASE   git host for the /git relay, default https://gitee.com
+//   GITEE_USERNAME   optional: skips the Gitee account lookup used for git auth
+//   (the full list, incl. TLS/retry/webhook/rate-limit settings, is in README.md)
 //
 // Generate a token hash:  echo -n "your-token" | sha256sum
 // (Windows PowerShell:    [System.BitConverter]::ToString(
@@ -45,34 +49,7 @@ func main() {
 	defer cfg.AuditFile.Close()
 
 	s := &server{cfg: cfg}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/pub/", s.handlePub)
-	mux.HandleFunc("/about", s.handleAbout)
-	mux.HandleFunc("/manifest", s.handleManifest)
-	mux.HandleFunc("/proxy", s.handleProxy)
-	mux.HandleFunc("/commit", s.handleCommit)
-	mux.HandleFunc("/append", s.handleAppend)
-	mux.HandleFunc("/read", s.handleRead)
-	mux.HandleFunc("/changes", s.handleChanges)
-	mux.HandleFunc("/search", s.handleSearch)
-	mux.HandleFunc("/batch-read", s.handleBatchRead)
-	mux.HandleFunc("/batch-commit", s.handleBatchCommit)
-	mux.HandleFunc("/metrics", s.handleMetrics)
-	mux.HandleFunc("/hooks/", s.handleHook)
-	mux.HandleFunc("/events", s.handleEvents)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "call GET /about for the full guide, or /manifest for parameter schemas")
-	})
-
-	// Issue #19: version the API. Additive-only policy — new endpoints get
-	// new paths, existing params grow optional fields only.
-	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
-	// context so each call can pick its upstream route (round 4).
-	// idemMiddleware deduplicates retried writes by Idempotency-Key (#26).
-	idem := newIdemStore()
-	handler := apiVersionHeader(s.metricsMiddleware(proxyModeMiddleware(idemMiddleware(idem, mux))))
+	handler := newHandler(s)
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
@@ -108,6 +85,39 @@ func main() {
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
+}
+
+// newHandler wires the routes and the middleware stack. Tests build the same
+// stack, so what they exercise is exactly what production serves.
+func newHandler(s *server) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/pub/", s.handlePub)
+	mux.HandleFunc("/git/", s.handleGit)
+	mux.HandleFunc("/about", s.handleAbout)
+	mux.HandleFunc("/manifest", s.handleManifest)
+	mux.HandleFunc("/proxy", s.handleProxy)
+	mux.HandleFunc("/commit", s.handleCommit)
+	mux.HandleFunc("/append", s.handleAppend)
+	mux.HandleFunc("/read", s.handleRead)
+	mux.HandleFunc("/changes", s.handleChanges)
+	mux.HandleFunc("/search", s.handleSearch)
+	mux.HandleFunc("/batch-read", s.handleBatchRead)
+	mux.HandleFunc("/batch-commit", s.handleBatchCommit)
+	mux.HandleFunc("/metrics", s.handleMetrics)
+	mux.HandleFunc("/hooks/", s.handleHook)
+	mux.HandleFunc("/events", s.handleEvents)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, "call GET /about for the full guide, or /manifest for parameter schemas")
+	})
+
+	// Issue #19: version the API. Additive-only policy — new endpoints get
+	// new paths, existing params grow optional fields only.
+	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
+	// context so each call can pick its upstream route (round 4).
+	// idemMiddleware deduplicates retried writes by Idempotency-Key (#26).
+	idem := newIdemStore()
+	return apiVersionHeader(s.metricsMiddleware(proxyModeMiddleware(idemMiddleware(idem, mux))))
 }
 
 // listener returns the systemd-passed socket when socket activation is in

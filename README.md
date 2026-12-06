@@ -33,10 +33,26 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 - 服务器持有全部真密钥，收到请求后注入密钥、转发到 GitHub/Gitee、把结果原样返回
 - 真密钥从头到尾不进 Agent 的上下文——泄露面从"GitHub 账号"缩小到"一个可随时撤销的代理 token"
 
+### 最顺的用法：把服务器当 git remote
+
+Agent 的沙箱里有 git，就不用再学一套接口。服务器直接充当它的 git remote，协议字节流原样转发，只把认证头换成真密钥：
+
+```bash
+git clone https://<代理token>@ap.lumjiel.top/git/github/<owner>/<repo>.git
+git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
+# 之后就是普通的 git：pull / switch -c / add / commit / push
+```
+
+- 代理 token 当 HTTP 密码用，用户名随意。令牌不要放在 `?token=` 里：会被 400 拒绝，否则它会留在 Agent 的 `.git/config` 和访问日志里
+- ro token 只能 clone / fetch / pull，rw token 才能 push；强推、删分支不做拦截，规则只来自平台（分支保护）
+- 一个提交推多个文件天然原子；推送被拒就是该先 pull，不需要乐观锁和幂等键
+- 平台拒绝了服务器自己的密钥时返回 502 而不是 401，Agent 不会误以为自己的 token 坏了
+
 ### 端点全景（`GET /manifest` 自描述，Agent 拿不准就查它）
 
 | 端点 | 干什么 |
 |---|---|
+| `GET/POST /git/{github\|gitee}/{owner}/{repo}.git/…` | **git remote**：Agent 直接 `git clone`，之后 pull / branch / commit / push 全是原生 git；smart-HTTP 字节流原样转发，只替换认证头 |
 | `GET /about` | **一次返回项目全手册**（铁律、记忆结构、端点速查、错误处理、实时配置）——Agent 会话开始调它，记忆区不用再塞长提示词 |
 | `GET /read` | 读文件返回明文（GitHub 默认 raw 省 33% 字节；`?sha=1` 走 JSON 模式返回真实 sha 供乐观锁） |
 | `POST /commit` | 写文件：传明文，服务端编码+查 sha；支持 `expected_sha` 乐观锁（409 冲突） |
@@ -61,6 +77,7 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | 文件 | 职责 |
 |---|---|
 | `main.go` | 入口、路由、中间件接线 |
+| `handlers_git.go` | git 通道：smart-HTTP 字节流转发、认证头替换、Gitee 账户名解析 |
 | `config.go` / `auth.go` | 配置与令牌、认证与响应辅助 |
 | `upstream.go` / `commit.go` | 上游调用、sha 缓存写路径 |
 | `handlers_*.go` | content（read/commit/append）、proxy、batch、repo（changes/search）、meta（health/manifest/events） |
@@ -103,6 +120,19 @@ WantedBy=sockets.target
 ```
 
 服务单元 `[Service]` 加一行 `Sockets=agent-proxy.socket`，代码自动检测 `LISTEN_FDS`。
+
+git 通道的请求体是流式的 pack 文件，可能很大、生成很慢，nginx 对 `/git/` 要关掉缓冲：
+
+```nginx
+location /git/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_request_buffering off;   # 推送边收边转
+    proxy_buffering off;           # 拉取边收边发
+    client_max_body_size 0;        # 推送体积不设上限，或按需写成 200m
+    proxy_read_timeout 600s;       # 大仓库生成 pack 需要时间
+}
+```
 
 ### 4. 把能力接给 Agent
 
@@ -180,6 +210,8 @@ go run ./cmd/genpubkey phone-agent-01
 | `PROXY_TOKEN_HASHES` | 逗号分隔的哈希（没有文件时用） | — |
 | `GITHUB_TOKEN` / `GITEE_TOKEN` | 平台真密钥 | — |
 | `GITHUB_API_BASE` / `GITEE_API_BASE` | API 地址 | 官方地址 |
+| `GITHUB_GIT_BASE` / `GITEE_GIT_BASE` | git 通道使用的 git 主机（协议在 web 主机上，不在 API 主机上） | `https://github.com` / `https://gitee.com` |
+| `GITEE_USERNAME` | Gitee git 鉴权用的用户名；不填则用令牌查一次账户名并缓存 | 自动查询 |
 | `LISTEN_ADDR` | 监听地址 | `:8080` |
 | `AUDIT_LOG` | 审计日志路径 | `./audit.log` |
 | `MAX_BODY_MB` | 请求体上限 | `10` |
@@ -198,6 +230,7 @@ go run ./cmd/genpubkey phone-agent-01
 
 ## 路线图
 
+- [x] git 通道：服务器充当 Agent 的 git remote，clone / branch / commit / push 用原生 git
 - [x] ro/rw 双令牌分级（token_hashes.txt `hash:ro|rw`，403 带 scope 字段）
 - [x] webhook 事件接收 + 游标读取（/hooks/{platform} + /events）
 - [x] 批量读写（/batch-read、/batch-commit 原子提交）
