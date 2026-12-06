@@ -22,7 +22,7 @@ const (
 	// git's smart-HTTP protocol lives on the web hosts, not the API hosts.
 	defaultGitHubGitBase = "https://github.com"
 	defaultGiteeGitBase  = "https://gitee.com"
-	defaultListen        = ":8080"
+	defaultListen        = "127.0.0.1:8080"
 	defaultAudit         = "./audit.log"
 	defaultMaxMB         = 10
 	defaultTimeoutSec    = 30
@@ -75,6 +75,13 @@ type config struct {
 	lastAlert    map[string]time.Time
 	authFailMu   sync.Mutex
 	authFailures []time.Time
+	authAlerted  time.Time // one auth_failures alert per window
+
+	// Git relays in flight, counted per token fingerprint. A relay holds a
+	// platform connection for as long as the client keeps going; without a
+	// bound one token could park on the whole pool and starve the others.
+	relayMu     sync.Mutex
+	relayActive map[string]int
 
 	// Write-path sha cache (issue #15) and the /batch-read window.
 	SHA       *shaCache
@@ -217,7 +224,8 @@ func loadConfig() (*config, error) {
 
 	c.AlertURL = strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL"))
 	c.AlertFormat = strings.ToLower(envOr("ALERT_WEBHOOK_FORMAT", "json"))
-	c.AlertCooldown = time.Duration(envInt("ALERT_COOLDOWN_SEC", 60)) * time.Second
+	c.AlertCooldown = time.Duration(envNonNegInt("ALERT_COOLDOWN_SEC", 60)) * time.Second
+	c.relayActive = map[string]int{}
 	c.AlertAuthFailures = envInt("ALERT_AUTH_FAILURES", 20)
 	c.AlertAuthWindow = time.Duration(envInt("ALERT_AUTH_WINDOW_SEC", 600)) * time.Second
 	c.alertClient = &http.Client{Timeout: 10 * time.Second}
@@ -225,9 +233,45 @@ func loadConfig() (*config, error) {
 	return c, nil
 }
 
+// gitRelayPerToken is how many git exchanges one token may have in flight.
+// A git client runs one or two at a time; sixteen leaves room for several
+// agents sharing a token and still stops one of them from filling the pool.
+const gitRelayPerToken = 16
+
+func (c *config) gitRelayEnter(fp string) bool {
+	c.relayMu.Lock()
+	defer c.relayMu.Unlock()
+	if c.relayActive == nil {
+		c.relayActive = map[string]int{}
+	}
+	if c.relayActive[fp] >= gitRelayPerToken {
+		return false
+	}
+	c.relayActive[fp]++
+	return true
+}
+
+func (c *config) gitRelayLeave(fp string) {
+	c.relayMu.Lock()
+	c.relayActive[fp]--
+	if c.relayActive[fp] <= 0 {
+		delete(c.relayActive, fp)
+	}
+	c.relayMu.Unlock()
+}
+
 // envInt reads a positive integer setting and falls back to def.
 func envInt(key string, def int) int {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+// envNonNegInt is envInt for settings where zero is a deliberate choice
+// ("no cooldown"), not a missing value.
+func envNonNegInt(key string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && n >= 0 {
 		return n
 	}
 	return def
@@ -266,19 +310,21 @@ func (c *config) reloadTokens() error {
 		if err != nil {
 			return fmt.Errorf("read TOKEN_HASH_FILE: %w", err)
 		}
-		for _, line := range strings.Split(string(data), "\n") {
+		// A rejected line is never echoed: an operator who pasted a real
+		// token instead of its hash must not have it copied into the log.
+		for i, line := range strings.Split(string(data), "\n") {
 			h, scope, ok := parse(line)
 			if ok {
 				set[h] = scope
 			} else if strings.TrimSpace(line) != "" {
-				return fmt.Errorf("invalid token hash line: %q", line)
+				return fmt.Errorf("TOKEN_HASH_FILE line %d is not a token hash (64 hex characters, optionally followed by :ro or :rw)", i+1)
 			}
 		}
 	} else if c.TokenHashes != "" {
-		for _, line := range strings.Split(c.TokenHashes, ",") {
+		for i, line := range strings.Split(c.TokenHashes, ",") {
 			h, scope, ok := parse(line)
 			if !ok {
-				return fmt.Errorf("invalid token hash: %q", line)
+				return fmt.Errorf("PROXY_TOKEN_HASHES entry %d is not a token hash (64 hex characters, optionally followed by :ro or :rw)", i+1)
 			}
 			set[h] = scope
 		}

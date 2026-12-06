@@ -65,7 +65,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"content":      "plain text, required",
 					"message":      "commit message",
 					"branch":       "default main",
-					"expected_sha": "optional optimistic lock: 409 + current_sha on mismatch",
+					"expected_sha": "optional optimistic lock: 409 on mismatch; the body carries the platform's reason",
 				},
 			},
 			"POST /append": map[string]interface{}{
@@ -114,6 +114,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"tls_retry":       "TLS handshake timeout env TLS_HANDSHAKE_TIMEOUT_SEC default 12s (was 5s); idempotent GET/HEAD retried once on network errors via UPSTREAM_RETRIES (default 2 tries) + UPSTREAM_RETRY_BACKOFF_MS (default 250); 4xx/5xx responses never retried. HTTP/2 explicitly disabled.",
 			"path":            "no '/'-segment equal to '..' (percent-encoded %2e%2e decoded first); no scheme; upstream host is fixed per platform",
 			"upstream_errors": "status preserved + X-Request-Id header + request_id + sanitized reason in body",
+			"git_relay":       "at most 16 git exchanges in flight per token; beyond that the relay answers 429 with Retry-After",
 			"sha_cache":       "write-path LRU 2000 entries TTL 5min; any 409/422 invalidates the entry; expected_sha bypasses the cache entirely",
 			"batch":           "batch window 15s (timeout:true + completed items on elapsed); concurrency BATCH_CONCURRENCY default 8",
 		},

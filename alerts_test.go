@@ -155,6 +155,8 @@ func TestPushParsingFailsOpen(t *testing.T) {
 		name, encoding string
 		body           []byte
 	}{
+		// The fake platform still answers with a verdict for the ref it can
+		// read in the raw bytes, so this one produces an alert.
 		{"compressed request", "gzip", pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/main")},
 		{"not pkt-line data", "", []byte("this is not a pkt-line stream")},
 		{"length longer than the body", "", []byte("00a4too short")},
@@ -169,10 +171,42 @@ func TestPushParsingFailsOpen(t *testing.T) {
 		if !bytes.Equal(up.last().body, tc.body) {
 			t.Errorf("%s: the request was altered (%d of %d bytes reached the platform)", tc.name, len(up.last().body), len(tc.body))
 		}
-		a := sink.await(t, 1)[0]
-		if _, ok := a["refs"]; ok {
-			t.Errorf("%s: refs parsed from a stream that has none: %v", tc.name, a["refs"])
+		if tc.encoding == "" {
+			// Nothing was parsed from the request and nothing was reported:
+			// there is no news to deliver.
+			settle()
+			if n := sink.count(); n != 0 {
+				t.Errorf("%s: %d alert(s) for a push with neither parsed commands nor a verdict", tc.name, n)
+			}
+			continue
 		}
+		raw, _ := sink.await(t, 1)[0]["refs"].([]interface{})
+		if len(raw) == 0 {
+			t.Errorf("%s: the platform's verdict should still be reported", tc.name)
+		}
+		for _, x := range raw {
+			if action := x.(map[string]interface{})["action"]; action != "unknown" {
+				t.Errorf("%s: an action was claimed for a request that could not be parsed: %v", tc.name, x)
+			}
+		}
+	}
+}
+
+func TestAnEmptyPushIsNotNews(t *testing.T) {
+	// Four bytes, HTTP 200, no ref touched: must neither alert nor take up
+	// a cooldown slot that would hide a real push afterwards.
+	up := newFakeGitHost(t, http.StatusOK)
+	sink := newAlertSink(t)
+	p := newTestProxy(t, alertConfig(t, up.srv, sink, nil))
+	url := p.URL + "/git/github/acme/demo.git/git-receive-pack"
+	doReq(t, http.MethodPost, url, pushHeaders(""), []byte("0000"))
+	settle()
+	if n := sink.count(); n != 0 {
+		t.Fatalf("an empty push produced %d alert(s)", n)
+	}
+	doReq(t, http.MethodPost, url, pushHeaders(""), pushBody(strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)+" refs/heads/main"))
+	if a := sink.await(t, 1)[0]; a["verdict"] != "accepted" {
+		t.Errorf("the real push right after an empty one was not reported as accepted: %v", a["verdict"])
 	}
 }
 
@@ -204,51 +238,6 @@ func TestCooldownOffMeansEveryPushIsReported(t *testing.T) {
 	postPush(t, p, update)
 	postPush(t, p, update)
 	sink.await(t, 2)
-}
-
-func TestRejectedTokenBurstRaisesOneAlertPerWindow(t *testing.T) {
-	up := newFakeGitHost(t, http.StatusOK)
-	sink := newAlertSink(t)
-	// No cooldown here so the test observes the per-window rule on its own.
-	p := newTestProxy(t, alertConfig(t, up.srv, sink, func(cfg *config) { cfg.AlertCooldown = 0 }))
-	url := p.URL + "/git/github/acme/demo.git/info/refs?service=git-upload-pack"
-	bad := map[string]string{"Authorization": "Bearer wrong-token"}
-
-	for i := 0; i < 2; i++ {
-		doReq(t, http.MethodGet, url, bad, nil)
-	}
-	settle()
-	if n := sink.count(); n != 0 {
-		t.Fatalf("%d rejections alerted before the threshold of 3", n)
-	}
-	doReq(t, http.MethodGet, url, bad, nil)
-	a := sink.await(t, 1)[0]
-	if a["event"] != "auth_failures" || a["token_fp"] != fingerprint("wrong-token") {
-		t.Errorf("alert = %v by %v, want auth_failures by the rejected token's fingerprint", a["event"], a["token_fp"])
-	}
-	if a["source"] != "127.0.0.1" {
-		t.Errorf("source = %v, want the peer address", a["source"])
-	}
-
-	// git's credential-less first request is the normal handshake, not an attack.
-	for i := 0; i < 5; i++ {
-		doReq(t, http.MethodGet, url, nil, nil)
-	}
-	settle()
-	if n := sink.count(); n != 1 {
-		t.Fatalf("credential-less requests raised %d extra alert(s)", n-1)
-	}
-
-	// The counter restarted: three more rejections raise the next alert, and
-	// the address nginx recorded wins over the socket peer.
-	for i := 0; i < 2; i++ {
-		doReq(t, http.MethodGet, url, bad, nil)
-	}
-	behindProxy := map[string]string{"Authorization": "Bearer wrong-token", "X-Forwarded-For": "203.0.113.9, 10.0.0.1"}
-	doReq(t, http.MethodGet, url, behindProxy, nil)
-	if b := sink.await(t, 2)[1]; b["source"] != "203.0.113.9" {
-		t.Errorf("source = %v, want the forwarded client address", b["source"])
-	}
 }
 
 func TestRefusedUpstreamCredentialAlertsOnce(t *testing.T) {

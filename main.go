@@ -67,7 +67,10 @@ func main() {
 				log.Printf("reload tokens failed: %v", err)
 				continue
 			}
-			log.Printf("tokens reloaded, count=%d", len(cfg.TokenCache))
+			cfg.TokenCacheMu.RLock()
+			n := len(cfg.TokenCache)
+			cfg.TokenCacheMu.RUnlock()
+			log.Printf("tokens reloaded, count=%d", n)
 		}
 	}()
 
@@ -75,6 +78,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// systemd socket activation: when started via agent-proxy.socket, the
