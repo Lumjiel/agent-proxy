@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 )
@@ -24,6 +23,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	platform := q.Get("platform")
+	defaultedPlatform := platform == ""
 	if platform == "" {
 		platform = "gitee"
 	}
@@ -40,7 +40,11 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	}
 	_, token, err := s.endpoint(platform)
 	if err != nil {
-		writeErrID(w, rid, http.StatusBadRequest, err.Error())
+		msg := err.Error()
+		if defaultedPlatform {
+			msg += " (platform defaults to gitee — pass platform=github for GitHub)"
+		}
+		writeErrID(w, rid, http.StatusBadRequest, msg)
 		return
 	}
 
@@ -83,10 +87,25 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req commitRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody))
-	if err := dec.Decode(&req); err != nil {
-		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
+	// content must be present, but it may be empty: refusing "" made it
+	// impossible to create an empty file or to truncate one, and the message
+	// ("content ... required") did not say that. The platform still has the
+	// last word on what it accepts.
+	var wire struct {
+		commitRequest
+		Content json.RawMessage `json:"content"`
+	}
+	if status, err := s.readJSONBody(r, &wire); err != nil {
+		writeErrID(w, rid, status, err.Error())
+		return
+	}
+	req := wire.commitRequest
+	if len(wire.Content) == 0 || string(wire.Content) == "null" {
+		writeErrID(w, rid, http.StatusBadRequest, "owner, repo, path and content are required")
+		return
+	}
+	if err := json.Unmarshal(wire.Content, &req.Content); err != nil {
+		writeErrID(w, rid, http.StatusBadRequest, "content must be a string")
 		return
 	}
 	if req.Platform == "" {
@@ -95,7 +114,7 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	if req.Branch == "" {
 		req.Branch = "main"
 	}
-	if req.Owner == "" || req.Repo == "" || req.Path == "" || req.Content == "" {
+	if req.Owner == "" || req.Repo == "" || req.Path == "" {
 		writeErrID(w, rid, http.StatusBadRequest, "owner, repo, path and content are required")
 		return
 	}
@@ -111,6 +130,7 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	status, body := s.doCommit(r.Context(), rid, fp, req)
 	s.cfg.audit(rid, fp, req.Platform, "COMMIT", req.Path, status, "")
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Request-Id", rid)
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
@@ -133,8 +153,8 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		commitRequest
 		Text string `json:"text"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody)).Decode(&req); err != nil {
-		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
+	if status, err := s.readJSONBody(r, &req); err != nil {
+		writeErrID(w, rid, status, err.Error())
 		return
 	}
 	if req.Platform == "" {
@@ -214,6 +234,7 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Request-Id", rid)
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
 }

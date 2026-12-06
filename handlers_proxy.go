@@ -79,9 +79,8 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req proxyRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody))
-	if err := dec.Decode(&req); err != nil {
-		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
+	if status, err := s.readJSONBody(r, &req); err != nil {
+		writeErrID(w, rid, status, err.Error())
 		return
 	}
 
