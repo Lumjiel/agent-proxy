@@ -13,14 +13,14 @@
 //   GITEE_TOKEN      real Gitee access token (never sent to the agent)
 //   GITHUB_API_BASE  default https://api.github.com
 //   GITEE_API_BASE   default https://gitee.com/api/v5
+//   GITHUB_GIT_BASE  git host for the /git relay, default https://github.com
+//   GITEE_GIT_BASE   git host for the /git relay, default https://gitee.com
+//   GITEE_USERNAME   optional: skips the Gitee account lookup used for git auth
 //   LISTEN_ADDR      default :8080
 //   AUDIT_LOG        default ./audit.log
 //   MAX_BODY_MB      default 10
 //   UPSTREAM_TIMEOUT_SEC  default 30
-//   GITHUB_GIT_BASE  git host for the /git relay, default https://github.com
-//   GITEE_GIT_BASE   git host for the /git relay, default https://gitee.com
-//   GITEE_USERNAME   optional: skips the Gitee account lookup used for git auth
-//   (the full list, incl. TLS/retry/webhook/rate-limit settings, is in README.md)
+//   (the full list, incl. TLS/retry/proxy settings, is in README.md)
 //
 // Generate a token hash:  echo -n "your-token" | sha256sum
 // (Windows PowerShell:    [System.BitConverter]::ToString(
@@ -59,10 +59,7 @@ func main() {
 				log.Printf("reload tokens failed: %v", err)
 				continue
 			}
-			if err := cfg.PubKeys.reload(); err != nil {
-				log.Printf("reload pub keys failed: %v", err)
-			}
-			log.Printf("tokens reloaded, count=%d, pub grants=%d", len(cfg.TokenCache), len(cfg.PubKeys.grants))
+			log.Printf("tokens reloaded, count=%d", len(cfg.TokenCache))
 		}
 	}()
 
@@ -92,7 +89,6 @@ func main() {
 func newHandler(s *server) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/pub/", s.handlePub)
 	mux.HandleFunc("/git/", s.handleGit)
 	mux.HandleFunc("/about", s.handleAbout)
 	mux.HandleFunc("/manifest", s.handleManifest)
@@ -100,13 +96,7 @@ func newHandler(s *server) http.Handler {
 	mux.HandleFunc("/commit", s.handleCommit)
 	mux.HandleFunc("/append", s.handleAppend)
 	mux.HandleFunc("/read", s.handleRead)
-	mux.HandleFunc("/changes", s.handleChanges)
-	mux.HandleFunc("/search", s.handleSearch)
 	mux.HandleFunc("/batch-read", s.handleBatchRead)
-	mux.HandleFunc("/batch-commit", s.handleBatchCommit)
-	mux.HandleFunc("/metrics", s.handleMetrics)
-	mux.HandleFunc("/hooks/", s.handleHook)
-	mux.HandleFunc("/events", s.handleEvents)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "call GET /about for the full guide, or /manifest for parameter schemas")
 	})
@@ -115,9 +105,7 @@ func newHandler(s *server) http.Handler {
 	// new paths, existing params grow optional fields only.
 	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
 	// context so each call can pick its upstream route (round 4).
-	// idemMiddleware deduplicates retried writes by Idempotency-Key (#26).
-	idem := newIdemStore()
-	return apiVersionHeader(s.metricsMiddleware(proxyModeMiddleware(idemMiddleware(idem, mux))))
+	return apiVersionHeader(proxyModeMiddleware(mux))
 }
 
 // listener returns the systemd-passed socket when socket activation is in

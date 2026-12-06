@@ -78,15 +78,25 @@ func (s *server) handleGit(w http.ResponseWriter, r *http.Request) {
 		writeScopeErr(w, rid, scope, "token scope is read-only: push needs an rw token")
 		return
 	}
-	markPlatform(r.Context(), platform)
 
-	status, note := s.relayGit(w, r, rid, platform, owner, repo, tail)
+	// A push changes files whose blob shas the write path may have cached.
+	// Drop the repo's entries as soon as the platform has accepted the push
+	// and before this server answers the client, so a write that follows
+	// immediately can never start from a stale sha.
+	var onAccepted func()
+	if tail == "git-receive-pack" {
+		repoPrefix := repoKeyPrefix(platform, owner, repo)
+		onAccepted = func() { s.cfg.SHA.invalidatePrefix(repoPrefix) }
+	}
+
+	status, note := s.relayGit(w, r, rid, platform, owner, repo, tail, onAccepted)
 	s.cfg.audit(rid, fp, platform, r.Method, logPath, status, note)
 }
 
 // relayGit forwards one smart-HTTP exchange and returns the status that was
-// sent to the client plus a note for the audit log.
-func (s *server) relayGit(w http.ResponseWriter, r *http.Request, rid, platform, owner, repo, tail string) (int, string) {
+// sent to the client plus a note for the audit log. onAccepted, when set, runs
+// after the platform has answered 2xx and before the client is told.
+func (s *server) relayGit(w http.ResponseWriter, r *http.Request, rid, platform, owner, repo, tail string, onAccepted func()) (int, string) {
 	base, auth, err := s.gitUpstream(r.Context(), platform)
 	if err != nil {
 		writeErrID(w, rid, http.StatusBadGateway, err.Error())
@@ -131,6 +141,9 @@ func (s *server) relayGit(w http.ResponseWriter, r *http.Request, rid, platform,
 			platform, strings.ToUpper(platform))
 		writeErrID(w, rid, http.StatusBadGateway, msg)
 		return http.StatusBadGateway, "upstream-credential-rejected"
+	}
+	if resp.StatusCode/100 == 2 && onAccepted != nil {
+		onAccepted()
 	}
 	for _, h := range []string{"Content-Type", "Cache-Control", "Expires", "Pragma"} {
 		if v := resp.Header.Get(h); v != "" {
