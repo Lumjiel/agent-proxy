@@ -68,7 +68,9 @@ func (s *server) authenticate(r *http.Request) (string, tokenScope, bool) {
 	}
 	scope, ok := s.cfg.tokenScopeOf(token)
 	if !ok {
-		return fingerprint(token), "", false
+		fp := fingerprint(token)
+		s.cfg.noteAuthFailure(r, fp)
+		return fp, "", false
 	}
 	return fingerprint(token), scope, true
 }
