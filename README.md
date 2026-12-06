@@ -49,6 +49,7 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | `GET /events` | webhook 事件游标流（`POST /hooks/{platform}` 接收平台推送） |
 | `GET /metrics` | 运行时指标：按端点 p50/p95、proxy/upstream 拆账、429 计数 |
 | `GET /manifest` | 全部端点与参数 schema 的自描述文档 |
+| `GET /pub/c/<key>/skills.tar.gz` | **capability URL**：无 token 下载私有仓库打包（现拉现打包不落盘，带 `X-Commit-Sha` + 内嵌 manifest）。一 Agent 一 key，撤销删行即可 |
 | `GET /health` | 健康检查（含 token scope 分布） |
 
 **所有端点**都支持 `?proxy=auto|direct|on`（默认 auto：GitHub 走代理/Gitee 直连；direct 强制直连排障；on 强制走代理）。HTTP/2 已显式关闭，幂等 GET 网络错误自动重试一次。
@@ -149,6 +150,24 @@ WantedBy=sockets.target
 | 部署重启 | **零断连** | systemd socket activation |
 | 连续 20 次 /read | 全部 200，0.30–0.58s，零 5s 超时 | TLS 12s + GET 重试 + 显式关 h2（issue #24） |
 
+## capability URL 下载（/pub）
+
+给"带不上 Authorization 头、也不该持有令牌"的客户端（多设备、沙箱 agent）用的只读通道。URL 本身就是凭证，配一次永久有效：
+
+```bash
+# 签发一条（明文 key 只显示一次，URL 给对应的那一个 Agent）
+go run ./cmd/genpubkey Lumjiel agents-skills main device phone-agent-01
+# 把输出的第一行追加到服务器 pub_keys.txt，然后 kill -HUP
+```
+
+- 请求：`GET /pub/c/<key>/skills.tar.gz`（**无 token**；非 GET 返回 405，无效 key 返回 404）
+- 服务端用 GitHub tarball API 一次取回（实测 2MB/1.7s，比逐文件拉 1042 次快几百倍），内存重打包、不落盘
+- 响应头 `X-Commit-Sha`；tar 内 `.install-manifest.json` 含 commit、生成时间、每文件 sha256+size——用于更新检测、精确卸载、按 commit 复现
+- **撤销**：从 `pub_keys.txt` 删掉对应行 + `kill -HUP`，该 URL 立即 404，其他 Agent 不受影响
+- nginx 对 `/pub/` 关访问日志（key 不落盘）+ 每 IP 10r/m 限流
+
+写通道（`/commit`、`/append`、`/batch-commit`）支持 `Idempotency-Key` 请求头：网络超时重试不产生重复提交，重复 key 回放首次响应（`X-Idempotent-Replay: 1`）。
+
 ## 配置参考
 
 见 [`.env.example`](.env.example)，全部环境变量：
@@ -166,6 +185,7 @@ WantedBy=sockets.target
 | `UPSTREAM_GITHUB_PROXY` | 仅 api.github.com 走的 HTTP 代理（直连慢时实测 35 倍提速） | 直连 |
 | `TLS_HANDSHAKE_TIMEOUT_SEC` | TLS 握手超时（放宽后消除抖动 502） | `12` |
 | `UPSTREAM_RETRIES` / `UPSTREAM_RETRY_BACKOFF_MS` | 幂等 GET/HEAD 网络错误重试次数与退避 | `2` / `250` |
+| `PUB_KEYS_FILE` | /pub capability key 清单（每行 hash\|owner\|repo\|ref\|prefix\|label） | `/opt/agent-proxy/pub_keys.txt` |
 | `BATCH_CONCURRENCY` | 批端点并发数（≤32） | `8` |
 | `RATE_LIMIT_GITHUB_CORE` / `RATE_LIMIT_GITHUB_SEARCH` / `RATE_LIMIT_GITEE` | 本地令牌桶，格式 `rate:burst` 或 `off` | `1.4:25` / `0.4:5` / `10:20` |
 | `GITHUB_WEBHOOK_SECRET` / `GITEE_WEBHOOK_SECRET` | webhook 签名密钥（只从环境读） | 未设则 503 |
@@ -183,6 +203,7 @@ WantedBy=sockets.target
 - [ ] 失败 webhook 通知（连续失败 / 陌生 token 时推消息给运营者）
 - [x] /about 自描述全手册 + AGENT_PROMPT 精简为三行（Agent 记忆不再塞长提示词）
 - [x] 每请求 proxy 参数 + TLS 12s + 幂等 GET 重试（issue #24/#25）
+- [x] capability URL 私有仓库打包下载（/pub，一 Agent 一 key，可撤销）+ 写幂等键
 - [ ] /batch-delete（服务端串行批量删除，Contents API 删除需逐文件取 sha）
 - [ ] MCP 层（官方 go-sdk，给桌面端 Agent 用）
 

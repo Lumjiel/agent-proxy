@@ -48,6 +48,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/pub/", s.handlePub)
 	mux.HandleFunc("/about", s.handleAbout)
 	mux.HandleFunc("/manifest", s.handleManifest)
 	mux.HandleFunc("/proxy", s.handleProxy)
@@ -69,7 +70,9 @@ func main() {
 	// new paths, existing params grow optional fields only.
 	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
 	// context so each call can pick its upstream route (round 4).
-	handler := apiVersionHeader(s.metricsMiddleware(proxyModeMiddleware(mux)))
+	// idemMiddleware deduplicates retried writes by Idempotency-Key (#26).
+	idem := newIdemStore()
+	handler := apiVersionHeader(s.metricsMiddleware(proxyModeMiddleware(idemMiddleware(idem, mux))))
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
@@ -79,7 +82,10 @@ func main() {
 				log.Printf("reload tokens failed: %v", err)
 				continue
 			}
-			log.Printf("tokens reloaded, count=%d", len(cfg.TokenCache))
+			if err := cfg.PubKeys.reload(); err != nil {
+				log.Printf("reload pub keys failed: %v", err)
+			}
+			log.Printf("tokens reloaded, count=%d, pub grants=%d", len(cfg.TokenCache), len(cfg.PubKeys.grants))
 		}
 	}()
 

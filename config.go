@@ -64,6 +64,9 @@ type config struct {
 
 	// Optional proxy for GitHub upstream calls only (Gitee stays direct).
 	githubProxyURL *url.URL
+
+	// Capability-URL grants for /pub (unguessable keys, no client token).
+	PubKeys *pubKeyStore
 }
 
 func envOr(key, fallback string) string {
@@ -174,6 +177,7 @@ func loadConfig() (*config, error) {
 		},
 	}
 	c.githubProxyURL = githubProxy
+	c.PubKeys = newPubKeyStore(envOr("PUB_KEYS_FILE", "/opt/agent-proxy/pub_keys.txt"))
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
 	}
