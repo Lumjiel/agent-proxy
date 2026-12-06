@@ -205,16 +205,29 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 	} else if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusUnprocessableEntity {
 		// Stale sha (or a rejected update): drop the cached entry either way.
 		s.cfg.SHA.invalidate(cacheKey)
-		if resp.StatusCode == http.StatusUnprocessableEntity &&
-			strings.Contains(string(data), "sha") {
-			return http.StatusConflict, mustJSON(map[string]interface{}{
-				"error":           "sha conflict: file changed since you read it",
-				"upstream_status": resp.StatusCode,
-				"reason":          json.RawMessage(mustJSON(string(data))),
-				"request_id":      rid,
-				"hint":            "re-read the file, merge your change, retry; do NOT blind-retry with the old sha",
-			})
+		// The bare upstream body ("sha wasn't supplied or is stale") carried
+		// neither a request_id nor a next step, so an agent could not tell a
+		// conflict from any other rejection, and the audit trail had nothing
+		// to correlate with. Keep the upstream status (422 with "sha" in the
+		// body is the platform's other shape for the same conflict) and add
+		// both.
+		status := resp.StatusCode
+		lower := strings.ToLower(string(data))
+		shaConflict := strings.Contains(lower, "sha")
+		if status == http.StatusUnprocessableEntity && shaConflict {
+			status = http.StatusConflict
 		}
+		hint := "the platform rejected the write; read the reason"
+		if shaConflict {
+			hint = "the file changed since you read it: re-read it (/read?sha=1), merge your change, retry with the new sha; do NOT blind-retry with the old sha"
+		}
+		return status, mustJSON(map[string]interface{}{
+			"error":           "upstream rejected the write",
+			"upstream_status": resp.StatusCode,
+			"reason":          json.RawMessage(mustJSON(clip(string(data), 500))),
+			"request_id":      rid,
+			"hint":            hint,
+		})
 	}
 	return resp.StatusCode, data
 }
