@@ -85,8 +85,14 @@ func (s *server) handleGit(w http.ResponseWriter, r *http.Request) {
 	// immediately can never start from a stale sha.
 	var onAccepted func()
 	if tail == "git-receive-pack" {
+		// Read the ref updates while the request streams through; the body
+		// reaches the platform untouched.
+		refs := parsePushCommands(r)
 		repoPrefix := repoKeyPrefix(platform, owner, repo)
-		onAccepted = func() { s.cfg.SHA.invalidatePrefix(repoPrefix) }
+		onAccepted = func() {
+			s.cfg.SHA.invalidatePrefix(repoPrefix)
+			s.cfg.notify(pushAlert(r, fp, platform, owner, repo, refs))
+		}
 	}
 
 	status, note := s.relayGit(w, r, rid, platform, owner, repo, tail, onAccepted)
@@ -140,6 +146,13 @@ func (s *server) relayGit(w http.ResponseWriter, r *http.Request, rid, platform,
 		msg := fmt.Sprintf("upstream rejected the server's %s credential (operator: check %s_TOKEN)",
 			platform, strings.ToUpper(platform))
 		writeErrID(w, rid, http.StatusBadGateway, msg)
+		s.cfg.notify(alert{
+			Event: "upstream_credential",
+			Text: fmt.Sprintf("%s rejected the server's credential for git access: clone and push keep failing until the token is renewed (%s_TOKEN)",
+				platform, strings.ToUpper(platform)),
+			Repo: owner + "/" + repo,
+			key:  "upstream_credential|" + platform,
+		})
 		return http.StatusBadGateway, "upstream-credential-rejected"
 	}
 	if resp.StatusCode/100 == 2 && onAccepted != nil {

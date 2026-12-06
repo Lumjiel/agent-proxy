@@ -89,8 +89,12 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 ### 1. 编译
 
 ```bash
-go build -o agent-proxy .
+./build.sh        # 服务器用的 agent-proxy-linux + 本机可执行文件，版本号写进二进制
+# 或者只要一个
+go build -trimpath -ldflags "-X main.version=$(git describe --tags --always --dirty)" -o agent-proxy .
 ```
+
+版本号可以在运行中的服务上直接查：`GET /health` 的 `version` 字段，或任意响应的 `X-Agent-Proxy-Version` 头。
 
 ### 2. 签发代理 token 并生成哈希
 
@@ -161,6 +165,61 @@ location /git/ {
 | Fine-grained token | 只勾选需要的仓库和权限 | 令牌能做的 = Agent 能做的 |
 | 分支保护 | main 分支加保护规则 | Agent 能提 PR、改文件，不能直接 push 到 main |
 
+## 告警
+
+审计日志没人看等于没有。配一个 webhook 地址，三类事情会主动通知你；不配则完全关闭。
+
+| 事件 | 触发 | 冷却 |
+|---|---|---|
+| `push` | 经 git 通道的推送被平台接受，消息里列出每个引用是新建、更新还是删除 | 同一仓库的同类推送 60 秒内合并成一条；删除不会被合并掉 |
+| `auth_failures` | 被拒绝的代理令牌在 10 分钟内达到 20 个：某个 Agent 拿着坏令牌，或有人在猜 | 每个时间窗一条 |
+| `upstream_credential` | 平台拒绝了服务器自己的密钥，clone 和 push 会一直失败 | 每个平台 60 秒一条 |
+
+git 客户端每次 clone / push 的第一个请求不带凭据（它先等 401 挑战），这不算鉴权失败。
+
+```bash
+# .env
+ALERT_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxxx   # 机器人地址
+ALERT_WEBHOOK_FORMAT=feishu        # json（默认）| feishu | wecom | dingtalk
+```
+
+`json` 格式原样发送 `{"event","text","ts","repo","refs","token_fp","source"}`，适合接自己的服务。发送在后台进行，失败只记日志，不影响触发它的请求；告警里只有令牌指纹，没有令牌。
+
+## 服务器加固清单
+
+代理层不限制 Agent 能做什么，所以真正要守住的只有一件事：**这台服务器是唯一持有真密钥的机器**。下面几项不减少任何便利，只保护服务器自己。清单是通用做法，没有在具体服务器上逐项验证过。
+
+- **只监听本机**：`LISTEN_ADDR=127.0.0.1:8080`，由 nginx 对外提供 TLS。
+- **用非特权用户跑**，`.env`、`token_hashes.txt`、`audit.log` 的权限设为 `0600`。
+- **systemd 沙箱**，在 `[Service]` 里加：
+
+  ```ini
+  NoNewPrivileges=yes
+  ProtectSystem=strict
+  ProtectHome=yes
+  PrivateTmp=yes
+  ReadWritePaths=/srv/agent-proxy
+  RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+  ```
+
+  `ReadWritePaths` 写实际的数据目录（审计日志所在处），否则服务起不来。
+- **审计日志轮转**，用 `copytruncate`，因为服务一直持有这个文件句柄：
+
+  ```text
+  # /etc/logrotate.d/agent-proxy
+  /srv/agent-proxy/audit.log {
+      weekly
+      rotate 12
+      compress
+      missingok
+      notifempty
+      copytruncate
+  }
+  ```
+
+- **备份要紧的几样**：`.env`、`token_hashes.txt`、nginx 配置。丢了就得去平台重新签发令牌。
+- **看得到**：用 `GET /health` 的 `version` 确认线上是哪个构建，再配上告警。
+
 ## 设计取舍
 
 几个想清楚才动手的点：
@@ -211,6 +270,9 @@ git 通道（开发机实测，公开仓库，2026-12-06；**服务器上的速�
 | `TLS_HANDSHAKE_TIMEOUT_SEC` | TLS 握手超时（放宽后消除抖动 502） | `12` |
 | `UPSTREAM_RETRIES` / `UPSTREAM_RETRY_BACKOFF_MS` | 幂等 GET/HEAD 网络错误重试次数与退避 | `2` / `250` |
 | `BATCH_CONCURRENCY` | `/batch-read` 并发数（≤32） | `8` |
+| `ALERT_WEBHOOK_URL` | 告警 webhook 地址；不填则告警关闭 | — |
+| `ALERT_WEBHOOK_FORMAT` | `json` / `feishu` / `wecom` / `dingtalk` | `json` |
+| `ALERT_COOLDOWN_SEC` / `ALERT_AUTH_FAILURES` / `ALERT_AUTH_WINDOW_SEC` | 同类告警冷却秒数 / 鉴权失败告警阈值 / 统计窗口秒数 | `60` / `20` / `600` |
 | `TOKEN_HASH_FILE` 行格式 | `<sha256>`（rw）或 `<sha256>:ro` / `:rw`，改完 `kill -HUP` 热生效 | — |
 
 ⚠️ `.env`、`token_hashes.txt`、`audit.log` 都不要进 git。
@@ -221,7 +283,9 @@ git 通道（开发机实测，公开仓库，2026-12-06；**服务器上的速�
 go test ./...
 ```
 
-覆盖认证的各种形式、只读令牌不能推、上游拒绝服务器凭据时的提示、Gitee 账户名解析失败不冻结、读取路径逐字节一致，以及一组端到端用例：用真的 git 客户端对着 `git-http-backend` 起的假源站做 clone、多文件提交推送、3MB 文件往返、分支、强推、删除、三种协议版本和浅克隆。没装 git 的环境会自动跳过端到端部分。
+覆盖认证的各种形式、只读令牌不能推、上游拒绝服务器凭据时的提示、Gitee 账户名解析失败不冻结、读取路径逐字节一致、告警的触发与冷却，以及一组端到端用例：用真的 git 客户端对着 `git-http-backend` 起的假源站做 clone、多文件提交推送、3MB 文件往返、分支、强推、删除、三种协议版本和浅克隆。没装 git 的环境会自动跳过端到端部分。
+
+推到 GitHub 后，CI（`.github/workflows/ci.yml`）会跑同样的检查并产出 `agent-proxy-linux` 构建产物。
 
 ## 路线图
 
@@ -229,7 +293,8 @@ go test ./...
 - [x] ro/rw 双令牌分级（token_hashes.txt `hash:ro|rw`，403 带 scope 字段）
 - [x] /about 自描述全手册 + AGENT_PROMPT 精简为三行（Agent 记忆不再塞长提示词）
 - [x] 每请求 proxy 参数 + TLS 12s + 幂等 GET 重试（issue #24/#25）
-- [ ] 告警通知（推送主分支、删除分支、连续鉴权失败时通知运营者）
+- [x] 告警通知（推送、连续鉴权失败、上游凭据被拒）
+- [x] 版本号写进二进制 + CI
 - [ ] MCP 层（官方 go-sdk，给支持 MCP 的桌面端 Agent 用）
 
 ## 致谢

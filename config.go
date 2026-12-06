@@ -59,6 +59,20 @@ type config struct {
 	// packfiles stream for as long as they take.
 	GitClient *http.Client
 
+	// Alerts (optional): pushes, rejected-token bursts and a refused upstream
+	// credential are posted to AlertURL. Off while AlertURL is empty.
+	AlertURL          string
+	AlertFormat       string // json (default) | feishu | wecom | dingtalk
+	AlertCooldown     time.Duration
+	AlertAuthFailures int
+	AlertAuthWindow   time.Duration
+
+	alertClient  *http.Client
+	alertMu      sync.Mutex
+	lastAlert    map[string]time.Time
+	authFailMu   sync.Mutex
+	authFailures []time.Time
+
 	// Write-path sha cache (issue #15) and the /batch-read window.
 	SHA       *shaCache
 	BatchTime time.Duration
@@ -191,7 +205,23 @@ func loadConfig() (*config, error) {
 			c.BatchCnc = n
 		}
 	}
+
+	c.AlertURL = strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL"))
+	c.AlertFormat = strings.ToLower(envOr("ALERT_WEBHOOK_FORMAT", "json"))
+	c.AlertCooldown = time.Duration(envInt("ALERT_COOLDOWN_SEC", 60)) * time.Second
+	c.AlertAuthFailures = envInt("ALERT_AUTH_FAILURES", 20)
+	c.AlertAuthWindow = time.Duration(envInt("ALERT_AUTH_WINDOW_SEC", 600)) * time.Second
+	c.alertClient = &http.Client{Timeout: 10 * time.Second}
+	c.lastAlert = map[string]time.Time{}
 	return c, nil
+}
+
+// envInt reads a positive integer setting and falls back to def.
+func envInt(key string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && n > 0 {
+		return n
+	}
+	return def
 }
 
 func hashToken(t string) string {
