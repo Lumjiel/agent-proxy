@@ -10,8 +10,8 @@ import (
 // shaCache memoizes blob shas so consecutive writes to the same file skip the
 // GET /contents round trip. A cached sha of "" means "file does not exist"
 // (create path) — also a valid cache hit. External changes are handled by:
-// TTL, 409/422 responses invalidating the entry, and webhook push events
-// clearing the whole repo prefix.
+// TTL, 409/422 responses invalidating the entry, and pushes relayed through
+// /git clearing the whole repo prefix.
 type shaEntry struct {
 	key string
 	sha string
@@ -93,5 +93,3 @@ func (c *shaCache) invalidatePrefix(prefix string) {
 		}
 	}
 }
-
-// ---------- local rate limiting (issue #16, zero-dependency token bucket) ----------

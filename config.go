@@ -59,29 +59,13 @@ type config struct {
 	// packfiles stream for as long as they take.
 	GitClient *http.Client
 
-	// Webhook receiver state (issue #11)
-	GitHubWebhookSecret string
-	GiteeWebhookSecret  string
-	EventsLog           string
-	EventsMu            sync.Mutex
-	EventsFile          *os.File
-	Events              []map[string]interface{} // ring buffer, newest last
-	EventsNextID        int64
-
-	// Write-path sha cache (issue #15) + local rate limiting (issue #16)
+	// Write-path sha cache (issue #15) and the /batch-read window.
 	SHA       *shaCache
-	Limiters  map[string]*tokenBucket
 	BatchTime time.Duration
 	BatchCnc  int
 
-	// Runtime metrics (issue #18)
-	Metrics *metricsReg
-
 	// Optional proxy for GitHub upstream calls only (Gitee stays direct).
 	githubProxyURL *url.URL
-
-	// Capability-URL grants for /pub (unguessable keys, no client token).
-	PubKeys *pubKeyStore
 }
 
 func envOr(key, fallback string) string {
@@ -131,8 +115,48 @@ func loadConfig() (*config, error) {
 			githubProxy = u
 		}
 	}
-	// Keep the field in sync for /about's runtime status (the transport
-	// closure captures the local variable; this is display-only).
+
+	pooled := &http.Transport{
+		Proxy: func(r *http.Request) (*url.URL, error) {
+			// Per-request proxy override via context (API param ?proxy=).
+			// Default "auto": GitHub through sing-box (measured 35x faster
+			// than the direct international link), Gitee direct.
+			switch proxyModeFrom(r.Context()) {
+			case "direct":
+				return nil, nil
+			case "on":
+				if githubProxy != nil {
+					return githubProxy, nil
+				}
+				return nil, nil
+			default: // auto
+				if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
+					return githubProxy, nil
+				}
+				return nil, nil
+			}
+		},
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   32,
+		MaxConnsPerHost:       64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   time.Duration(tlsHandshakeSec) * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		// HTTP/2 explicitly disabled: a nil TLSNextProto makes net/http
+		// auto-enable h2, contradicting the old comment. Setting an empty
+		// map really turns it off (issue #24). Live test 2026-12-05: h2
+		// multiplexes concurrent 1MB transfers onto one connection and
+		// GitHub flow control stalls them ("timeout awaiting response
+		// headers"). HTTP/1.1 pool is correct for fan-out.
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	// Layer order (outermost first): retryRT -> pooled h1 transport. retryRT
+	// gives idempotent GETs one backoff retry on network errors (issue #24).
+	restTransport := defaultRetryRT(pooled)
+	gitTransport := pooled.Clone()
+	// A large clone can spend a long time computing the pack before the
+	// first byte; the REST header timeout must not cut it off.
+	gitTransport.ResponseHeaderTimeout = 120 * time.Second
 
 	c := &config{
 		GitHubToken: strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
@@ -147,75 +171,18 @@ func loadConfig() (*config, error) {
 		TokenHashes: strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
 		AuditFile:   af,
 		TokenCache:  make(map[string]tokenScope),
-		HTTPClient: &http.Client{
-			Timeout: time.Duration(timeoutSec) * time.Second,
-			// timingRT adds upstream-time accounting (#18) and local rate
-			// limiting (#16) on top of the pooled transport (#12).
-			// Layer order (outermost first): timingRT -> retryRT -> h1 transport.
-			// retryRT gives idempotent GETs one backoff retry on network errors
-			// (issue #24); timingRT keeps rate limiting + upstream accounting
-			// outside so a retry is seen as part of the same logical call.
-			Transport: timingRT{base: defaultRetryRT(&http.Transport{
-				Proxy: func(r *http.Request) (*url.URL, error) {
-					// Per-request proxy override via context (API param ?proxy=).
-					// Default "auto": GitHub through sing-box (measured 35x
-					// faster than the direct international link), Gitee direct.
-					switch proxyModeFrom(r.Context()) {
-					case "direct":
-						return nil, nil
-					case "on":
-						if githubProxy != nil {
-							return githubProxy, nil
-						}
-						return nil, nil
-					default: // auto
-						if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
-							return githubProxy, nil
-						}
-						return nil, nil
-					}
-				},
-				MaxIdleConns:          200,
-				MaxIdleConnsPerHost:   32,
-				MaxConnsPerHost:       64,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   time.Duration(tlsHandshakeSec) * time.Second,
-				ResponseHeaderTimeout: 20 * time.Second,
-				// HTTP/2 explicitly disabled: a nil TLSNextProto makes net/http
-				// auto-enable h2, contradicting the old comment. Setting an
-				// empty map really turns it off (issue #24). Live test 2026-12-05:
-				// h2 multiplexes concurrent 1MB transfers onto one connection
-				// and GitHub flow control stalls them ("timeout awaiting
-				// response headers"). HTTP/1.1 pool is correct for fan-out.
-				TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
-			})},
-		},
+		HTTPClient:  &http.Client{Timeout: time.Duration(timeoutSec) * time.Second, Transport: restTransport},
 	}
 	c.githubProxyURL = githubProxy
 	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", defaultGitHubGitBase), "/")
 	c.GiteeGitBase = strings.TrimRight(envOr("GITEE_GIT_BASE", defaultGiteeGitBase), "/")
 	c.GiteeUsername = strings.TrimSpace(os.Getenv("GITEE_USERNAME"))
-	c.GitClient = &http.Client{Transport: c.HTTPClient.Transport}
-	c.PubKeys = newPubKeyStore(envOr("PUB_KEYS_FILE", "/opt/agent-proxy/pub_keys.txt"))
+	c.GitClient = &http.Client{Transport: defaultRetryRT(gitTransport)}
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
 	}
 
-	// Webhook secrets: only from env, never logged or returned.
-	c.GitHubWebhookSecret = strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET"))
-	c.GiteeWebhookSecret = strings.TrimSpace(os.Getenv("GITEE_WEBHOOK_SECRET"))
-	eventsPath := envOr("EVENTS_LOG", "./events.log")
-	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open events log: %w", err)
-	}
-	c.EventsLog = eventsPath
-	c.EventsFile = ef
-	c.loadEventsFile()
-
 	c.SHA = newSHACache(2000, 5*time.Minute)
-	c.Limiters = buildLimiters()
-	loadConfigLimiters = c.Limiters
 	c.BatchTime = 15 * time.Second
 	c.BatchCnc = 8
 	if v := os.Getenv("BATCH_CONCURRENCY"); v != "" {
@@ -224,35 +191,7 @@ func loadConfig() (*config, error) {
 			c.BatchCnc = n
 		}
 	}
-	c.Metrics = newMetricsReg()
-
 	return c, nil
-}
-
-// loadEventsFile replays the append-only events log so the in-memory cursor
-// survives restarts. Personal scale: keep the newest 2000.
-func (c *config) loadEventsFile() {
-	data, err := os.ReadFile(c.EventsLog)
-	if err != nil {
-		return
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var ev map[string]interface{}
-		if json.Unmarshal([]byte(line), &ev) != nil {
-			continue
-		}
-		c.Events = append(c.Events, ev)
-		if n, ok := ev["id"].(float64); ok && int64(n) >= c.EventsNextID {
-			c.EventsNextID = int64(n) + 1
-		}
-	}
-	if len(c.Events) > 2000 {
-		c.Events = c.Events[len(c.Events)-2000:]
-	}
 }
 
 func hashToken(t string) string {
@@ -326,6 +265,9 @@ func (c *config) tokenScopeOf(token string) (tokenScope, bool) {
 }
 
 func (c *config) audit(rid, fp, platform, method, reqPath string, status int, note string) {
+	if c.AuditFile == nil {
+		return
+	}
 	rec := map[string]interface{}{
 		"ts":       time.Now().UTC().Format(time.RFC3339),
 		"rid":      rid,
@@ -339,9 +281,6 @@ func (c *config) audit(rid, fp, platform, method, reqPath string, status int, no
 		rec["note"] = note
 	}
 	b, _ := json.Marshal(rec)
-	if c.AuditFile == nil {
-		return
-	}
 	c.AuditMu.Lock()
 	_, _ = c.AuditFile.Write(append(b, '\n'))
 	c.AuditMu.Unlock()

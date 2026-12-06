@@ -44,10 +44,13 @@ func testConfig(t *testing.T, tokens map[string]string) *config {
 		GiteeBase:     "https://gitee.com/api/v5",
 		GitHubGitBase: defaultGitHubGitBase,
 		GiteeGitBase:  defaultGiteeGitBase,
+		MaxBody:       10 << 20,
 		TokenCache:    cache,
+		SHA:           newSHACache(100, time.Minute),
+		BatchTime:     15 * time.Second,
+		BatchCnc:      8,
 		HTTPClient:    &http.Client{Transport: tr, Timeout: 15 * time.Second},
 		AuditFile:     audit,
-		Metrics:       newMetricsReg(),
 	}
 	c.GitClient = &http.Client{Transport: tr}
 	return c

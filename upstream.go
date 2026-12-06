@@ -93,20 +93,35 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(derr))
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	// In raw mode the body IS the file, so a file that merely starts with '['
+	// must not be mistaken for Gitee's "missing path answered with a
+	// directory listing (an array) and HTTP 200".
+	isRaw := raw && platform == "github"
+	// One byte past the limit tells "exactly at the limit" apart from
+	// "truncated": a silently shortened file would be handed on as truth.
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody+1))
+	if rerr != nil {
+		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(rerr))
+	}
+	if int64(len(body)) > s.cfg.MaxBody {
+		return "", 0, "", http.StatusRequestEntityTooLarge, fmt.Errorf(
+			"file is larger than the proxy limit of %d MB; fetch it with git instead (git clone through /git)",
+			s.cfg.MaxBody/(1024*1024))
+	}
 	trimmed := bytes.TrimSpace(body)
-	if resp.StatusCode == http.StatusNotFound || (len(trimmed) > 0 && trimmed[0] == '[') {
+	if resp.StatusCode == http.StatusNotFound || (!isRaw && len(trimmed) > 0 && trimmed[0] == '[') {
 		return "", 0, "", http.StatusNotFound, errors.New("file not found")
 	}
 	if resp.StatusCode/100 != 2 {
 		return "", 0, "", resp.StatusCode, fmt.Errorf("read failed (%d): %.200s", resp.StatusCode, string(trimmed))
 	}
 
-	if raw && platform == "github" {
-		// Raw body IS the file content. No JSON envelope → no sha/size fields;
-		// sha comes from the cache when the write path has seen this file.
+	if isRaw {
+		// No trimming: a trailing newline or leading indentation is part of
+		// the file. No JSON envelope → no sha; the write-path cache supplies
+		// one when it has seen this file.
 		sha, _ = s.cfg.SHA.get(shaKey(platform, owner, repo, branch, filePath))
-		return sha, len(trimmed), string(trimmed), http.StatusOK, nil
+		return sha, len(body), string(body), http.StatusOK, nil
 	}
 
 	var info struct {
