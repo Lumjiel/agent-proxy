@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	scopeRO tokenScope = "ro" // read-only: /read /manifest /changes /search, GET /proxy
-	scopeRW tokenScope = "rw" // read-write: everything
+	scopeRO tokenScope = "ro" // read-only: /read /batch-read /manifest, GET /proxy, git fetch
+	scopeRW tokenScope = "rw" // read-write: everything, git push included
 )
 
 func newRequestID() string {
@@ -22,11 +22,12 @@ func newRequestID() string {
 }
 
 // apiVersionHeader stamps every response with the API version (issue #19).
-// Compatibility policy: additive only — never rename/remove fields, new
-// endpoints get new paths, new params must be optional.
+// Policy: additive changes keep the number; removing or renaming an endpoint
+// or a field bumps it. 2 = the endpoints that re-implemented git were removed.
 func apiVersionHeader(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Agent-Proxy-Api", "1")
+		w.Header().Set("X-Agent-Proxy-Api", "2")
+		w.Header().Set("X-Agent-Proxy-Version", version)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -49,6 +50,17 @@ func (s *server) authenticate(r *http.Request) (string, tokenScope, bool) {
 		token = strings.TrimSpace(h[7:])
 	}
 	if token == "" {
+		// git sends "user:password"; the password is the proxy token (a URL of
+		// the form https://<token>@host sends it as the username instead).
+		if u, p, ok := r.BasicAuth(); ok {
+			if p != "" {
+				token = p
+			} else {
+				token = u
+			}
+		}
+	}
+	if token == "" {
 		token = r.URL.Query().Get("token")
 	}
 	if token == "" {
@@ -56,7 +68,9 @@ func (s *server) authenticate(r *http.Request) (string, tokenScope, bool) {
 	}
 	scope, ok := s.cfg.tokenScopeOf(token)
 	if !ok {
-		return fingerprint(token), "", false
+		fp := fingerprint(token)
+		s.cfg.noteAuthFailure(r, fp)
+		return fp, "", false
 	}
 	return fingerprint(token), scope, true
 }

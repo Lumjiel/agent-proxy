@@ -19,10 +19,13 @@ import (
 const (
 	defaultGitHubBase = "https://api.github.com"
 	defaultGiteeBase  = "https://gitee.com/api/v5"
-	defaultListen     = ":8080"
-	defaultAudit      = "./audit.log"
-	defaultMaxMB      = 10
-	defaultTimeoutSec = 30
+	// git's smart-HTTP protocol lives on the web hosts, not the API hosts.
+	defaultGitHubGitBase = "https://github.com"
+	defaultGiteeGitBase  = "https://gitee.com"
+	defaultListen        = "127.0.0.1:8080"
+	defaultAudit         = "./audit.log"
+	defaultMaxMB         = 10
+	defaultTimeoutSec    = 30
 )
 
 type tokenScope string
@@ -44,29 +47,49 @@ type config struct {
 	TokenCacheMu sync.RWMutex
 	HTTPClient   *http.Client
 
-	// Webhook receiver state (issue #11)
-	GitHubWebhookSecret string
-	GiteeWebhookSecret  string
-	EventsLog           string
-	EventsMu            sync.Mutex
-	EventsFile          *os.File
-	Events              []map[string]interface{} // ring buffer, newest last
-	EventsNextID        int64
+	// Git smart-HTTP relay: this server acts as the agent's git remote.
+	GitHubGitBase string
+	GiteeGitBase  string
+	GiteeUsername string // optional override of the account lookup
 
-	// Write-path sha cache (issue #15) + local rate limiting (issue #16)
+	giteeUserMu     sync.Mutex
+	giteeUser       string // resolved lazily, kept until the platform refuses it
+	giteeUserErr    error  // the last failed lookup, held for GiteeUserRetry
+	giteeUserFailed time.Time
+	GiteeUserRetry  time.Duration // how long a failed lookup is not retried
+
+	// Same pooled transport as HTTPClient but without the overall deadline:
+	// packfiles stream for as long as they take.
+	GitClient *http.Client
+
+	// Alerts (optional): pushes, rejected-token bursts and a refused upstream
+	// credential are posted to AlertURL. Off while AlertURL is empty.
+	AlertURL          string
+	AlertFormat       string // json (default) | feishu | wecom | dingtalk
+	AlertCooldown     time.Duration
+	AlertAuthFailures int
+	AlertAuthWindow   time.Duration
+
+	alertClient  *http.Client
+	alertMu      sync.Mutex
+	lastAlert    map[string]time.Time
+	authFailMu   sync.Mutex
+	authFailures []time.Time
+	authAlerted  time.Time // one auth_failures alert per window
+
+	// Git relays in flight, counted per token fingerprint. A relay holds a
+	// platform connection for as long as the client keeps going; without a
+	// bound one token could park on the whole pool and starve the others.
+	relayMu     sync.Mutex
+	relayActive map[string]int
+
+	// Write-path sha cache (issue #15) and the /batch-read window.
 	SHA       *shaCache
-	Limiters  map[string]*tokenBucket
 	BatchTime time.Duration
 	BatchCnc  int
 
-	// Runtime metrics (issue #18)
-	Metrics *metricsReg
-
 	// Optional proxy for GitHub upstream calls only (Gitee stays direct).
 	githubProxyURL *url.URL
-
-	// Capability-URL grants for /pub (unguessable keys, no client token).
-	PubKeys *pubKeyStore
 }
 
 func envOr(key, fallback string) string {
@@ -116,8 +139,48 @@ func loadConfig() (*config, error) {
 			githubProxy = u
 		}
 	}
-	// Keep the field in sync for /about's runtime status (the transport
-	// closure captures the local variable; this is display-only).
+
+	pooled := &http.Transport{
+		Proxy: func(r *http.Request) (*url.URL, error) {
+			// Per-request proxy override via context (API param ?proxy=).
+			// Default "auto": GitHub through sing-box (measured 35x faster
+			// than the direct international link), Gitee direct.
+			switch proxyModeFrom(r.Context()) {
+			case "direct":
+				return nil, nil
+			case "on":
+				if githubProxy != nil {
+					return githubProxy, nil
+				}
+				return nil, nil
+			default: // auto
+				if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
+					return githubProxy, nil
+				}
+				return nil, nil
+			}
+		},
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   32,
+		MaxConnsPerHost:       64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   time.Duration(tlsHandshakeSec) * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		// HTTP/2 explicitly disabled: a nil TLSNextProto makes net/http
+		// auto-enable h2, contradicting the old comment. Setting an empty
+		// map really turns it off (issue #24). Live test 2026-12-05: h2
+		// multiplexes concurrent 1MB transfers onto one connection and
+		// GitHub flow control stalls them ("timeout awaiting response
+		// headers"). HTTP/1.1 pool is correct for fan-out.
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	// Layer order (outermost first): retryRT -> pooled h1 transport. retryRT
+	// gives idempotent GETs one backoff retry on network errors (issue #24).
+	restTransport := defaultRetryRT(pooled)
+	gitTransport := pooled.Clone()
+	// A large clone can spend a long time computing the pack before the
+	// first byte; the REST header timeout must not cut it off.
+	gitTransport.ResponseHeaderTimeout = 120 * time.Second
 
 	c := &config{
 		GitHubToken: strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
@@ -132,71 +195,24 @@ func loadConfig() (*config, error) {
 		TokenHashes: strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
 		AuditFile:   af,
 		TokenCache:  make(map[string]tokenScope),
-		HTTPClient: &http.Client{
-			Timeout: time.Duration(timeoutSec) * time.Second,
-			// timingRT adds upstream-time accounting (#18) and local rate
-			// limiting (#16) on top of the pooled transport (#12).
-			// Layer order (outermost first): timingRT -> retryRT -> h1 transport.
-			// retryRT gives idempotent GETs one backoff retry on network errors
-			// (issue #24); timingRT keeps rate limiting + upstream accounting
-			// outside so a retry is seen as part of the same logical call.
-			Transport: timingRT{base: defaultRetryRT(&http.Transport{
-				Proxy: func(r *http.Request) (*url.URL, error) {
-					// Per-request proxy override via context (API param ?proxy=).
-					// Default "auto": GitHub through sing-box (measured 35x
-					// faster than the direct international link), Gitee direct.
-					switch proxyModeFrom(r.Context()) {
-					case "direct":
-						return nil, nil
-					case "on":
-						if githubProxy != nil {
-							return githubProxy, nil
-						}
-						return nil, nil
-					default: // auto
-						if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
-							return githubProxy, nil
-						}
-						return nil, nil
-					}
-				},
-				MaxIdleConns:          200,
-				MaxIdleConnsPerHost:   32,
-				MaxConnsPerHost:       64,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   time.Duration(tlsHandshakeSec) * time.Second,
-				ResponseHeaderTimeout: 20 * time.Second,
-				// HTTP/2 explicitly disabled: a nil TLSNextProto makes net/http
-				// auto-enable h2, contradicting the old comment. Setting an
-				// empty map really turns it off (issue #24). Live test 2026-12-05:
-				// h2 multiplexes concurrent 1MB transfers onto one connection
-				// and GitHub flow control stalls them ("timeout awaiting
-				// response headers"). HTTP/1.1 pool is correct for fan-out.
-				TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
-			})},
-		},
+		HTTPClient:  &http.Client{Timeout: time.Duration(timeoutSec) * time.Second, Transport: restTransport},
 	}
 	c.githubProxyURL = githubProxy
-	c.PubKeys = newPubKeyStore(envOr("PUB_KEYS_FILE", "/opt/agent-proxy/pub_keys.txt"))
+	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", defaultGitHubGitBase), "/")
+	c.GiteeGitBase = strings.TrimRight(envOr("GITEE_GIT_BASE", defaultGiteeGitBase), "/")
+	c.GiteeUsername = strings.TrimSpace(os.Getenv("GITEE_USERNAME"))
+	c.GiteeUserRetry = 30 * time.Second
+	// Redirects are handed to the client, never followed here: the client has
+	// no credential for another host, and a 301 on a POST would drop its body.
+	c.GitClient = &http.Client{
+		Transport:     defaultRetryRT(gitTransport),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
 	}
 
-	// Webhook secrets: only from env, never logged or returned.
-	c.GitHubWebhookSecret = strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET"))
-	c.GiteeWebhookSecret = strings.TrimSpace(os.Getenv("GITEE_WEBHOOK_SECRET"))
-	eventsPath := envOr("EVENTS_LOG", "./events.log")
-	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open events log: %w", err)
-	}
-	c.EventsLog = eventsPath
-	c.EventsFile = ef
-	c.loadEventsFile()
-
 	c.SHA = newSHACache(2000, 5*time.Minute)
-	c.Limiters = buildLimiters()
-	loadConfigLimiters = c.Limiters
 	c.BatchTime = 15 * time.Second
 	c.BatchCnc = 8
 	if v := os.Getenv("BATCH_CONCURRENCY"); v != "" {
@@ -205,35 +221,60 @@ func loadConfig() (*config, error) {
 			c.BatchCnc = n
 		}
 	}
-	c.Metrics = newMetricsReg()
 
+	c.AlertURL = strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL"))
+	c.AlertFormat = strings.ToLower(envOr("ALERT_WEBHOOK_FORMAT", "json"))
+	c.AlertCooldown = time.Duration(envNonNegInt("ALERT_COOLDOWN_SEC", 60)) * time.Second
+	c.relayActive = map[string]int{}
+	c.AlertAuthFailures = envInt("ALERT_AUTH_FAILURES", 20)
+	c.AlertAuthWindow = time.Duration(envInt("ALERT_AUTH_WINDOW_SEC", 600)) * time.Second
+	c.alertClient = &http.Client{Timeout: 10 * time.Second}
+	c.lastAlert = map[string]time.Time{}
 	return c, nil
 }
 
-// loadEventsFile replays the append-only events log so the in-memory cursor
-// survives restarts. Personal scale: keep the newest 2000.
-func (c *config) loadEventsFile() {
-	data, err := os.ReadFile(c.EventsLog)
-	if err != nil {
-		return
+// gitRelayPerToken is how many git exchanges one token may have in flight.
+// A git client runs one or two at a time; sixteen leaves room for several
+// agents sharing a token and still stops one of them from filling the pool.
+const gitRelayPerToken = 16
+
+func (c *config) gitRelayEnter(fp string) bool {
+	c.relayMu.Lock()
+	defer c.relayMu.Unlock()
+	if c.relayActive == nil {
+		c.relayActive = map[string]int{}
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var ev map[string]interface{}
-		if json.Unmarshal([]byte(line), &ev) != nil {
-			continue
-		}
-		c.Events = append(c.Events, ev)
-		if n, ok := ev["id"].(float64); ok && int64(n) >= c.EventsNextID {
-			c.EventsNextID = int64(n) + 1
-		}
+	if c.relayActive[fp] >= gitRelayPerToken {
+		return false
 	}
-	if len(c.Events) > 2000 {
-		c.Events = c.Events[len(c.Events)-2000:]
+	c.relayActive[fp]++
+	return true
+}
+
+func (c *config) gitRelayLeave(fp string) {
+	c.relayMu.Lock()
+	c.relayActive[fp]--
+	if c.relayActive[fp] <= 0 {
+		delete(c.relayActive, fp)
 	}
+	c.relayMu.Unlock()
+}
+
+// envInt reads a positive integer setting and falls back to def.
+func envInt(key string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+// envNonNegInt is envInt for settings where zero is a deliberate choice
+// ("no cooldown"), not a missing value.
+func envNonNegInt(key string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && n >= 0 {
+		return n
+	}
+	return def
 }
 
 func hashToken(t string) string {
@@ -269,19 +310,21 @@ func (c *config) reloadTokens() error {
 		if err != nil {
 			return fmt.Errorf("read TOKEN_HASH_FILE: %w", err)
 		}
-		for _, line := range strings.Split(string(data), "\n") {
+		// A rejected line is never echoed: an operator who pasted a real
+		// token instead of its hash must not have it copied into the log.
+		for i, line := range strings.Split(string(data), "\n") {
 			h, scope, ok := parse(line)
 			if ok {
 				set[h] = scope
 			} else if strings.TrimSpace(line) != "" {
-				return fmt.Errorf("invalid token hash line: %q", line)
+				return fmt.Errorf("TOKEN_HASH_FILE line %d is not a token hash (64 hex characters, optionally followed by :ro or :rw)", i+1)
 			}
 		}
 	} else if c.TokenHashes != "" {
-		for _, line := range strings.Split(c.TokenHashes, ",") {
+		for i, line := range strings.Split(c.TokenHashes, ",") {
 			h, scope, ok := parse(line)
 			if !ok {
-				return fmt.Errorf("invalid token hash: %q", line)
+				return fmt.Errorf("PROXY_TOKEN_HASHES entry %d is not a token hash (64 hex characters, optionally followed by :ro or :rw)", i+1)
 			}
 			set[h] = scope
 		}
@@ -307,6 +350,9 @@ func (c *config) tokenScopeOf(token string) (tokenScope, bool) {
 }
 
 func (c *config) audit(rid, fp, platform, method, reqPath string, status int, note string) {
+	if c.AuditFile == nil {
+		return
+	}
 	rec := map[string]interface{}{
 		"ts":       time.Now().UTC().Format(time.RFC3339),
 		"rid":      rid,

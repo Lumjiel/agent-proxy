@@ -13,10 +13,16 @@
 //   GITEE_TOKEN      real Gitee access token (never sent to the agent)
 //   GITHUB_API_BASE  default https://api.github.com
 //   GITEE_API_BASE   default https://gitee.com/api/v5
+//   GITHUB_GIT_BASE  git host for the /git relay, default https://github.com
+//   GITEE_GIT_BASE   git host for the /git relay, default https://gitee.com
+//   GITEE_USERNAME   optional: skips the Gitee account lookup used for git auth
 //   LISTEN_ADDR      default :8080
 //   AUDIT_LOG        default ./audit.log
 //   MAX_BODY_MB      default 10
 //   UPSTREAM_TIMEOUT_SEC  default 30
+//   ALERT_WEBHOOK_URL optional: pushes, rejected-token bursts and a refused
+//                    upstream credential are posted here (see README.md)
+//   (the full list, incl. TLS/retry/proxy/alert settings, is in README.md)
 //
 // Generate a token hash:  echo -n "your-token" | sha256sum
 // (Windows PowerShell:    [System.BitConverter]::ToString(
@@ -37,6 +43,12 @@ import (
 	"time"
 )
 
+// version is stamped at build time so a running binary can say which commit
+// it was built from (./build.sh does it):
+//
+//	go build -ldflags "-X main.version=$(git describe --tags --always --dirty)" .
+var version = "dev"
+
 func main() {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -45,34 +57,7 @@ func main() {
 	defer cfg.AuditFile.Close()
 
 	s := &server{cfg: cfg}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/pub/", s.handlePub)
-	mux.HandleFunc("/about", s.handleAbout)
-	mux.HandleFunc("/manifest", s.handleManifest)
-	mux.HandleFunc("/proxy", s.handleProxy)
-	mux.HandleFunc("/commit", s.handleCommit)
-	mux.HandleFunc("/append", s.handleAppend)
-	mux.HandleFunc("/read", s.handleRead)
-	mux.HandleFunc("/changes", s.handleChanges)
-	mux.HandleFunc("/search", s.handleSearch)
-	mux.HandleFunc("/batch-read", s.handleBatchRead)
-	mux.HandleFunc("/batch-commit", s.handleBatchCommit)
-	mux.HandleFunc("/metrics", s.handleMetrics)
-	mux.HandleFunc("/hooks/", s.handleHook)
-	mux.HandleFunc("/events", s.handleEvents)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "call GET /about for the full guide, or /manifest for parameter schemas")
-	})
-
-	// Issue #19: version the API. Additive-only policy — new endpoints get
-	// new paths, existing params grow optional fields only.
-	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
-	// context so each call can pick its upstream route (round 4).
-	// idemMiddleware deduplicates retried writes by Idempotency-Key (#26).
-	idem := newIdemStore()
-	handler := apiVersionHeader(s.metricsMiddleware(proxyModeMiddleware(idemMiddleware(idem, mux))))
+	handler := newHandler(s)
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
@@ -82,10 +67,10 @@ func main() {
 				log.Printf("reload tokens failed: %v", err)
 				continue
 			}
-			if err := cfg.PubKeys.reload(); err != nil {
-				log.Printf("reload pub keys failed: %v", err)
-			}
-			log.Printf("tokens reloaded, count=%d, pub grants=%d", len(cfg.TokenCache), len(cfg.PubKeys.grants))
+			cfg.TokenCacheMu.RLock()
+			n := len(cfg.TokenCache)
+			cfg.TokenCacheMu.RUnlock()
+			log.Printf("tokens reloaded, count=%d", n)
 		}
 	}()
 
@@ -93,6 +78,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// systemd socket activation: when started via agent-proxy.socket, the
@@ -103,11 +89,35 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen error: %v", err)
 	}
-	log.Printf("agent-proxy listening on %s (tokens=%d, gitee=%v, github=%v)",
-		cfg.ListenAddr, len(cfg.TokenCache), cfg.GiteeToken != "", cfg.GitHubToken != "")
+	log.Printf("agent-proxy %s listening on %s (tokens=%d, gitee=%v, github=%v)",
+		version, cfg.ListenAddr, len(cfg.TokenCache), cfg.GiteeToken != "", cfg.GitHubToken != "")
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
+}
+
+// newHandler wires the routes and the middleware stack. Tests build the same
+// stack, so what they exercise is exactly what production serves.
+func newHandler(s *server) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/git/", s.handleGit)
+	mux.HandleFunc("/about", s.handleAbout)
+	mux.HandleFunc("/manifest", s.handleManifest)
+	mux.HandleFunc("/proxy", s.handleProxy)
+	mux.HandleFunc("/commit", s.handleCommit)
+	mux.HandleFunc("/append", s.handleAppend)
+	mux.HandleFunc("/read", s.handleRead)
+	mux.HandleFunc("/batch-read", s.handleBatchRead)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, "call GET /about for the full guide, or /manifest for parameter schemas")
+	})
+
+	// Issue #19: version the API. Additive-only policy — new endpoints get
+	// new paths, existing params grow optional fields only.
+	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
+	// context so each call can pick its upstream route (round 4).
+	return apiVersionHeader(proxyModeMiddleware(mux))
 }
 
 // listener returns the systemd-passed socket when socket activation is in

@@ -90,7 +90,6 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusBadRequest, err.Error())
 		return
 	}
-	markPlatform(r.Context(), req.Platform)
 	if req.Platform == "gitee" {
 		req.Path, req.Params = rewriteGiteeIssuePath(req.Path, req.Params)
 	}

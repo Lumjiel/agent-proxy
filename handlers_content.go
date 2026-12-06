@@ -27,7 +27,6 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	if platform == "" {
 		platform = "gitee"
 	}
-	markPlatform(r.Context(), platform)
 	owner := q.Get("owner")
 	repo := q.Get("repo")
 	filePath := q.Get("path")
@@ -109,7 +108,6 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	markPlatform(r.Context(), req.Platform)
 	status, body := s.doCommit(r.Context(), rid, fp, req)
 	s.cfg.audit(rid, fp, req.Platform, "COMMIT", req.Path, status, "")
 	w.Header().Set("Content-Type", "application/json")
@@ -142,7 +140,6 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	if req.Platform == "" {
 		req.Platform = "github"
 	}
-	markPlatform(r.Context(), req.Platform)
 	if req.Branch == "" {
 		req.Branch = "main"
 	}
@@ -170,7 +167,9 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	sha := ""
 	if fsha, _, plain, status, ferr := s.fetchFile(r.Context(), req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token, false); ferr != nil {
 		if status != http.StatusNotFound {
-			writeErrID(w, rid, http.StatusBadGateway, ferr.Error())
+			// The fetch status is the honest answer (403, 413, 502...), not
+			// a blanket "bad gateway".
+			writeErrID(w, rid, status, ferr.Error())
 			return
 		}
 	} else {

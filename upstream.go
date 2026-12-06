@@ -93,20 +93,35 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(derr))
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
+	// In raw mode the body IS the file, so a file that merely starts with '['
+	// must not be mistaken for Gitee's "missing path answered with a
+	// directory listing (an array) and HTTP 200".
+	isRaw := raw && platform == "github"
+	// One byte past the limit tells "exactly at the limit" apart from
+	// "truncated": a silently shortened file would be handed on as truth.
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody+1))
+	if rerr != nil {
+		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(rerr))
+	}
+	if int64(len(body)) > s.cfg.MaxBody {
+		return "", 0, "", http.StatusRequestEntityTooLarge, fmt.Errorf(
+			"file is larger than the proxy limit of %d MB; fetch it with git instead (git clone through /git)",
+			s.cfg.MaxBody/(1024*1024))
+	}
 	trimmed := bytes.TrimSpace(body)
-	if resp.StatusCode == http.StatusNotFound || (len(trimmed) > 0 && trimmed[0] == '[') {
+	if resp.StatusCode == http.StatusNotFound || (!isRaw && len(trimmed) > 0 && trimmed[0] == '[') {
 		return "", 0, "", http.StatusNotFound, errors.New("file not found")
 	}
 	if resp.StatusCode/100 != 2 {
 		return "", 0, "", resp.StatusCode, fmt.Errorf("read failed (%d): %.200s", resp.StatusCode, string(trimmed))
 	}
 
-	if raw && platform == "github" {
-		// Raw body IS the file content. No JSON envelope → no sha/size fields;
-		// sha comes from the cache when the write path has seen this file.
+	if isRaw {
+		// No trimming: a trailing newline or leading indentation is part of
+		// the file. No JSON envelope → no sha; the write-path cache supplies
+		// one when it has seen this file.
 		sha, _ = s.cfg.SHA.get(shaKey(platform, owner, repo, branch, filePath))
-		return sha, len(trimmed), string(trimmed), http.StatusOK, nil
+		return sha, len(body), string(body), http.StatusOK, nil
 	}
 
 	var info struct {
@@ -128,48 +143,4 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 		plain = string(decoded)
 	}
 	return info.SHA, info.Size, plain, http.StatusOK, nil
-}
-
-// apiJSON is the shared upstream JSON call for composite endpoints
-// (/batch-commit's multi-step flows): auth header/query handled per platform.
-func (s *server) apiJSON(ctx context.Context, platform, method, apiPath string, q url.Values, payload interface{}, token string) (int, []byte, error) {
-	base, _, _ := s.endpoint(platform)
-	parsed, err := url.Parse(base + apiPath)
-	if err != nil {
-		return 0, nil, err
-	}
-	if q == nil {
-		q = url.Values{}
-	}
-	if platform == "gitee" {
-		q.Set("access_token", token)
-	}
-	parsed.RawQuery = q.Encode()
-	var bodyReader io.Reader
-	if payload != nil {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return 0, nil, err
-		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, parsed.String(), bodyReader)
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("User-Agent", "agent-proxy/1.0")
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if platform == "github" {
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/vnd.github+json")
-	}
-	resp, err := s.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return 0, nil, errors.New(sanitizeUpstreamErr(err))
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody))
-	return resp.StatusCode, data, nil
 }

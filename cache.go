@@ -10,8 +10,8 @@ import (
 // shaCache memoizes blob shas so consecutive writes to the same file skip the
 // GET /contents round trip. A cached sha of "" means "file does not exist"
 // (create path) — also a valid cache hit. External changes are handled by:
-// TTL, 409/422 responses invalidating the entry, and webhook push events
-// clearing the whole repo prefix.
+// TTL, 409/422 responses invalidating the entry, and pushes relayed through
+// /git clearing the whole repo prefix.
 type shaEntry struct {
 	key string
 	sha string
@@ -32,10 +32,6 @@ func newSHACache(capacity int, ttl time.Duration) *shaCache {
 
 func shaKey(platform, owner, repo, branch, path string) string {
 	return strings.Join([]string{platform, owner, repo, branch, path}, "|")
-}
-
-func repoKeyPrefix(platform, owner, repo string) string {
-	return strings.Join([]string{platform, owner, repo, ""}, "|")
 }
 
 func (c *shaCache) get(key string) (string, bool) {
@@ -83,15 +79,17 @@ func (c *shaCache) invalidate(key string) {
 	}
 }
 
-func (c *shaCache) invalidatePrefix(prefix string) {
+// invalidateRepo drops every cached sha of a repository. Owner and repo are
+// compared without regard to case: the platforms are case-insensitive about
+// them, and a push through /git may spell them differently from a /commit.
+func (c *shaCache) invalidateRepo(platform, owner, repo string) {
+	prefix := strings.ToLower(platform + "|" + owner + "|" + repo + "|")
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k, el := range c.m {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(strings.ToLower(k), prefix) {
 			c.order.Remove(el)
 			delete(c.m, k)
 		}
 	}
 }
-
-// ---------- local rate limiting (issue #16, zero-dependency token bucket) ----------
