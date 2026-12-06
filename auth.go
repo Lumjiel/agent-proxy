@@ -27,6 +27,7 @@ func newRequestID() string {
 func apiVersionHeader(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Agent-Proxy-Api", "1")
+		w.Header().Set("X-Agent-Proxy-Version", version)
 		next.ServeHTTP(w, r)
 	})
 }
