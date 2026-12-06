@@ -20,7 +20,9 @@
 //   AUDIT_LOG        default ./audit.log
 //   MAX_BODY_MB      default 10
 //   UPSTREAM_TIMEOUT_SEC  default 30
-//   (the full list, incl. TLS/retry/proxy settings, is in README.md)
+//   ALERT_WEBHOOK_URL optional: pushes, rejected-token bursts and a refused
+//                    upstream credential are posted here (see README.md)
+//   (the full list, incl. TLS/retry/proxy/alert settings, is in README.md)
 //
 // Generate a token hash:  echo -n "your-token" | sha256sum
 // (Windows PowerShell:    [System.BitConverter]::ToString(
@@ -40,6 +42,12 @@ import (
 	"syscall"
 	"time"
 )
+
+// version is stamped at build time so a running binary can say which commit
+// it was built from (./build.sh does it):
+//
+//	go build -ldflags "-X main.version=$(git describe --tags --always --dirty)" .
+var version = "dev"
 
 func main() {
 	cfg, err := loadConfig()
@@ -77,8 +85,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen error: %v", err)
 	}
-	log.Printf("agent-proxy listening on %s (tokens=%d, gitee=%v, github=%v)",
-		cfg.ListenAddr, len(cfg.TokenCache), cfg.GiteeToken != "", cfg.GitHubToken != "")
+	log.Printf("agent-proxy %s listening on %s (tokens=%d, gitee=%v, github=%v)",
+		version, cfg.ListenAddr, len(cfg.TokenCache), cfg.GiteeToken != "", cfg.GitHubToken != "")
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}

@@ -15,6 +15,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.cfg.TokenCacheMu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":            "ok",
+		"version":           version,
 		"github_configured": s.cfg.GitHubToken != "",
 		"gitee_configured":  s.cfg.GiteeToken != "",
 		"token_count":       len(s.cfg.TokenCache),

@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          # The toolchain the deploy binaries are built with (see go.mod for
+          # the declared minimum language version).
+          go-version: stable
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          test -z "${unformatted}" || { echo "not gofmt-clean:"; echo "${unformatted}"; exit 1; }
+      - run: go vet ./...
+      # The end-to-end cases drive a real git client against git-http-backend,
+      # which the runner image ships with git.
+      - run: go test -race ./...
+      - name: build
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${GITHUB_SHA::7}" -o agent-proxy-linux .
+          go version -m agent-proxy-linux | grep -E 'ldflags|vcs.revision'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-proxy-linux
+          path: agent-proxy-linux
+          if-no-files-found: error
