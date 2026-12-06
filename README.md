@@ -49,7 +49,7 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | `GET /events` | webhook 事件游标流（`POST /hooks/{platform}` 接收平台推送） |
 | `GET /metrics` | 运行时指标：按端点 p50/p95、proxy/upstream 拆账、429 计数 |
 | `GET /manifest` | 全部端点与参数 schema 的自描述文档 |
-| `GET /pub/c/<key>/skills.tar.gz` | **capability URL**：无 token 下载私有仓库打包（现拉现打包不落盘，带 `X-Commit-Sha` + 内嵌 manifest）。一 Agent 一 key，撤销删行即可 |
+| `GET /pub/c/<key>/<repo>[/<ref>].tar.gz[?prefix=]` | **capability URL**：无 token 按需拉取任意私有仓库（同一 key 可拉不同仓库，现拉现打包不落盘，`X-Commit-Sha` + manifest）。一 Agent 一 key，撤销删行即可 |
 | `GET /health` | 健康检查（含 token scope 分布） |
 
 **所有端点**都支持 `?proxy=auto|direct|on`（默认 auto：GitHub 走代理/Gitee 直连；direct 强制直连排障；on 强制走代理）。HTTP/2 已显式关闭，幂等 GET 网络错误自动重试一次。
@@ -156,11 +156,13 @@ WantedBy=sockets.target
 
 ```bash
 # 签发一条（明文 key 只显示一次，URL 给对应的那一个 Agent）
-go run ./cmd/genpubkey Lumjiel agents-skills main device phone-agent-01
-# 把输出的第一行追加到服务器 pub_keys.txt，然后 kill -HUP
+go run ./cmd/genpubkey phone-agent-01
+# 把输出的第一行（hash）追加到服务器 pub_keys.txt，然后 kill -HUP
+# 可加 owner repo 参数把 key 限制到单个仓库
 ```
 
-- 请求：`GET /pub/c/<key>/skills.tar.gz`（**无 token**；非 GET 返回 405，无效 key 返回 404）
+- 请求：`GET /pub/c/<key>/<repo>[/<ref>].tar.gz[?prefix=子目录]`（**无 token**；同一 key 可按需拉取任意私有仓库，非 GET 405，无效 key/不存在仓库 404）
+- key 只管鉴权；仓库在 URL 里指定；边界 = GitHub token 可见的全部私有仓库。给 key 配 owner/repo 可收窄（越权 403）
 - 服务端用 GitHub tarball API 一次取回（实测 2MB/1.7s，比逐文件拉 1042 次快几百倍），内存重打包、不落盘
 - 响应头 `X-Commit-Sha`；tar 内 `.install-manifest.json` 含 commit、生成时间、每文件 sha256+size——用于更新检测、精确卸载、按 commit 复现
 - **撤销**：从 `pub_keys.txt` 删掉对应行 + `kill -HUP`，该 URL 立即 404，其他 Agent 不受影响

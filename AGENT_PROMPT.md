@@ -24,10 +24,13 @@ GET {{SERVER_URL}}/about?token={{PROXY_TOKEN}}
 比如无头沙箱、只能 GET 一个 URL 的客户端——用 capability URL（URL 本身就是凭证，不需要 header、不需要 token）：
 
 ```
-GET https://ap.lumjiel.top/pub/c/<分配给你的key>/skills.tar.gz
+GET https://ap.lumjiel.top/pub/c/<分配给你的key>/<仓库名>[/<分支>].tar.gz[?prefix=子目录]
 ```
 
-返回一个 tar.gz，内含 `device/` 下的技能文件 + `.install-manifest.json`（commit、每文件 sha256/size，用于判断更新和精确卸载）。响应头 `X-Commit-Sha` 是当前 commit。**每个 Agent 有自己独立的 key，不要向别人索要或用别人的 key**；key 泄露就告知用户撤销。
+- 同一把 key 可按需拉取你账号下的**任意私有仓库**（如 `agents-skills`、`personal-agent-memory`），仓库名在 URL 里指定
+- 返回 tar.gz，内含该仓库文件 + `.install-manifest.json`（commit、每文件 sha256/size，用于判断更新和精确卸载）
+- `?prefix=device` 可只取仓库里的某个子目录；响应头 `X-Commit-Sha` 是当前 commit
+- **每个 Agent 有自己独立的 key，不要向别人索要或用别人的 key**；key 泄露就告知用户撤销
 
 ## 只有一条真正的铁律
 

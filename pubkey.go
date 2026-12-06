@@ -9,16 +9,20 @@ import (
 	"sync"
 )
 
-// pubGrant binds an unguessable capability key to one read-only download.
-// The key itself never appears on disk — only its SHA-256 hash does, so an
-// audit/log leak of the config file cannot be replayed as a URL.
+// pubGrant authorizes capability-URL access. Since 2026-12-06 the key is a
+// pure credential: it is NOT bound to one repo. The caller names the repo
+// and ref in the URL; the boundary is the GitHub token's own visibility
+// (all private repos of the account). A grant may optionally narrow that
+// with Owner / Repo, left empty for an unrestricted key.
+//
+// The plaintext key never touches disk — only its SHA-256 hash is stored,
+// so a leaked config cannot be replayed as a URL.
 type pubGrant struct {
-	Hash       string // sha256 hex of the capability key
-	Owner      string
-	Repo       string
-	Ref        string // branch/tag/sha
-	PathPrefix string // optional subdirectory inside the repo to export
-	Label      string // operator note, never returned to clients
+	Hash   string // sha256 hex of the capability key
+	Owner  string // optional: restrict to one owner
+	Repo   string // optional: restrict to one repo
+	Prefix string // optional: legacy path-prefix note
+	Label  string // operator note, never returned to clients
 }
 
 type pubKeyStore struct {
@@ -33,13 +37,13 @@ func newPubKeyStore(path string) *pubKeyStore {
 	return s
 }
 
-// reload parses pub_keys.txt. Format per line:
+// reload parses pub_keys.txt. Formats accepted (backward compatible):
 //
-//	<sha256>|<owner>|<repo>|<ref>|<path_prefix>|<label>
+//	<sha256>                                          — unrestricted key (new)
+//	<sha256>|<owner>|<repo>|<ref>|<prefix>|<label>    — legacy, extra fields kept as restrictions
 //
 // Blank lines and lines starting with # are ignored. A malformed line is
-// skipped (logged to stderr) rather than aborting — one bad row must not
-// take down every capability.
+// skipped rather than aborting — one bad row must not disable every key.
 func (s *pubKeyStore) reload() error {
 	data, err := os.ReadFile(s.file)
 	if err != nil {
@@ -57,33 +61,29 @@ func (s *pubKeyStore) reload() error {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		parts := strings.Split(line, "|")
-		if len(parts) < 4 {
-			fmt.Fprintf(os.Stderr, "pubkeys: skip malformed line: %q\n", line)
-			continue
+		// Strip inline comments: "<hash>   # label" (new unrestricted format).
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+			if line == "" {
+				continue
+			}
 		}
+		parts := strings.Split(line, "|")
 		h := strings.ToLower(strings.TrimSpace(parts[0]))
 		if len(h) != 64 {
 			fmt.Fprintf(os.Stderr, "pubkeys: skip invalid hash: %q\n", h)
 			continue
 		}
-		g := pubGrant{
-			Hash:  h,
-			Owner: strings.TrimSpace(parts[1]),
-			Repo:  strings.TrimSpace(parts[2]),
-			Ref:   strings.TrimSpace(parts[3]),
+		g := pubGrant{Hash: h}
+		if len(parts) >= 3 {
+			g.Owner = strings.TrimSpace(parts[1])
+			g.Repo = strings.TrimSpace(parts[2])
 		}
-		if len(parts) > 4 {
-			g.PathPrefix = strings.Trim(parts[4], "/")
+		if len(parts) >= 5 {
+			g.Prefix = strings.TrimSpace(parts[4])
 		}
-		if len(parts) > 5 {
+		if len(parts) >= 6 {
 			g.Label = strings.TrimSpace(parts[5])
-		}
-		if g.Owner == "" || g.Repo == "" {
-			continue
-		}
-		if g.Ref == "" {
-			g.Ref = "main"
 		}
 		next[h] = g
 	}

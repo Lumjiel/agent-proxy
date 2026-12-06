@@ -1,13 +1,16 @@
-// genpubkey issues one unguessable capability key for /pub and prints both
-// the line to append to pub_keys.txt and the URL to hand to one agent.
+// genpubkey issues one unguessable capability key for /pub. The key is a pure
+// credential: its holder can download ANY private repo visible to the
+// server's GitHub token, naming the repo in the URL. Optionally restrict it
+// to one owner/repo.
 //
 // Usage:
 //
-//	go run ./cmd/genpubkey <owner> <repo> [ref] [path_prefix] [label]
+//	go run ./cmd/genpubkey [label] [owner] [repo]
 //
-// Example:
+// Examples:
 //
-//	go run ./cmd/genpubkey Lumjiel agents-skills main device phone-agent-01
+//	go run ./cmd/genpubkey phone-agent-01                 # any repo (recommended)
+//	go run ./cmd/genpubkey skills-bot Lumjiel agents-skills  # restricted to one repo
 //
 // The key is generated with crypto/rand and printed ONCE. Only its SHA-256
 // hash is stored in pub_keys.txt — the plaintext key exists only in the URL
@@ -24,20 +27,15 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: genpubkey <owner> <repo> [ref] [path_prefix] [label]")
-		os.Exit(2)
+	label, owner, repo := "", "", ""
+	if len(os.Args) > 1 {
+		label = os.Args[1]
 	}
-	owner, repo := os.Args[1], os.Args[2]
-	ref, prefix, label := "main", "", ""
+	if len(os.Args) > 2 {
+		owner = os.Args[2]
+	}
 	if len(os.Args) > 3 {
-		ref = os.Args[3]
-	}
-	if len(os.Args) > 4 {
-		prefix = os.Args[4]
-	}
-	if len(os.Args) > 5 {
-		label = os.Args[5]
+		repo = os.Args[3]
 	}
 
 	buf := make([]byte, 32)
@@ -50,9 +48,14 @@ func main() {
 	hash := hex.EncodeToString(sum[:])
 
 	fmt.Println("=== append this line to pub_keys.txt ===")
-	fmt.Printf("%s|%s|%s|%s|%s|%s\n", hash, owner, repo, ref, prefix, label)
+	if owner != "" && repo != "" {
+		fmt.Printf("%s|%s|%s|||\n", hash, owner, repo)
+	} else {
+		fmt.Printf("%s   # %s\n", hash, label)
+	}
 	fmt.Println("=== capability URL (give to ONE agent; shown once) ===")
-	fmt.Printf("https://ap.lumjiel.top/pub/c/%s/skills.tar.gz\n", key)
+	fmt.Printf("base: https://ap.lumjiel.top/pub/c/%s/<repo>[/<ref>].tar.gz\n", key)
+	fmt.Printf("e.g.: https://ap.lumjiel.top/pub/c/%s/agents-skills/main.tar.gz?prefix=device\n", key)
 	fmt.Println("=== revoke ===")
 	fmt.Println("delete the line above from pub_keys.txt, then: kill -HUP $(pidof agent-proxy)")
 }

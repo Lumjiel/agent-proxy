@@ -43,10 +43,10 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"denied":   "writes with an ro token return 403 {\"error\":..., \"scope\":\"ro\", \"request_id\":...}",
 		},
 		"endpoints": map[string]interface{}{
-			"GET /health":                    "liveness, no auth; includes token_scopes {ro:n,rw:n} and hooks_ready",
-			"GET /pub/c/<key>/skills.tar.gz": "capability-URL download — NO proxy token needed; the unguessable key IS the credential (hashed in pub_keys.txt). GET only (405 otherwise); invalid key 404; streams a GitHub repo tarball rebuilt in memory with X-Commit-Sha header and .install-manifest.json (commit, generated_at, files[] sha256+size). One key per agent; revoke by deleting its line + SIGHUP.",
-			"GET /about":                     "full operating guide in one call (rules, memory layout, endpoint quick-ref, error table, live config) — call at session start instead of keeping a long prompt; token required, no token values returned",
-			"GET /manifest":                  "this document, no auth required but token accepted",
+			"GET /health": "liveness, no auth; includes token_scopes {ro:n,rw:n} and hooks_ready",
+			"GET /pub/c/<key>/<repo>[/<ref>].tar.gz[?prefix=subdir]": "capability-URL download — NO proxy token needed; the unguessable key IS the credential (SHA-256 in pub_keys.txt). The key authorizes; repo/ref named per request; boundary = GitHub token visibility (all account private repos), optionally narrowed by key owner/repo (403 otherwise). GET only (405); invalid key / missing repo 404. Streams GitHub tarball rebuilt in memory with X-Commit-Sha + .install-manifest.json (commit, generated_at, files[] sha256+size). Revoke: delete key line + SIGHUP.",
+			"GET /about":    "full operating guide in one call (rules, memory layout, endpoint quick-ref, error table, live config) — call at session start instead of keeping a long prompt; token required, no token values returned",
+			"GET /manifest": "this document, no auth required but token accepted",
 			"GET /read": map[string]interface{}{
 				"params": map[string]string{
 					"platform": "github|gitee (default gitee)",
@@ -169,7 +169,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		"limits": map[string]string{
 			"body":            fmt.Sprintf("%d MB", s.cfg.MaxBody/(1024*1024)),
 			"idempotency":     "write endpoints /commit /append /batch-commit accept Idempotency-Key header: repeats within 10min replay the first response (X-Idempotent-Replay: 1), preventing duplicate commits on timeout retries; in-memory TTL 10min/500 entries, restart falls back to sha/409",
-			"pub_auth":        "/pub uses capability keys, not proxy tokens: key never stored in plaintext (SHA-256 in pub_keys.txt), nginx disables access_log for /pub and rate-limits 10r/m per IP; issue keys with go run ./cmd/genpubkey",
+			"pub_auth":        "/pub uses capability keys, not proxy tokens: key never stored in plaintext (SHA-256 in pub_keys.txt), nginx disables access_log for /pub and rate-limits 10r/m per IP; issue keys with go run ./cmd/genpubkey [label] [owner] [repo] (no owner/repo = unrestricted), URL form /pub/c/<key>/<repo>[/<ref>].tar.gz?prefix=<subdir>",
 			"proxy_mode":      "any endpoint accepts ?proxy=auto|direct|on (context-level): auto=GitHub via proxy/Gitee direct, direct=force no proxy (troubleshooting), on=force proxy; invalid values fall back to auto",
 			"tls_retry":       "TLS handshake timeout env TLS_HANDSHAKE_TIMEOUT_SEC default 12s (was 5s); idempotent GET/HEAD retried once on network errors via UPSTREAM_RETRIES (default 2 tries) + UPSTREAM_RETRY_BACKOFF_MS (default 250); 4xx/5xx responses never retried. HTTP/2 explicitly disabled.",
 			"path":            "no '/'-segment equal to '..' (percent-encoded %2e%2e decoded first); no scheme; upstream host is fixed per platform",
