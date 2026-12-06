@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +86,16 @@ func loadConfig() (*config, error) {
 			return nil, fmt.Errorf("invalid UPSTREAM_TIMEOUT_SEC: %q", v)
 		}
 	}
+	// Issue #24: the international link to GitHub jitters; a hard 5s TLS
+	// handshake cap caused intermittent 502s. Default 12s, env-overridable.
+	tlsHandshakeSec := 12
+	if v := os.Getenv("TLS_HANDSHAKE_TIMEOUT_SEC"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("invalid TLS_HANDSHAKE_TIMEOUT_SEC: %q", v)
+		}
+		tlsHandshakeSec = n
+	}
 
 	af, err := os.OpenFile(envOr("AUDIT_LOG", defaultAudit), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -101,6 +113,8 @@ func loadConfig() (*config, error) {
 			githubProxy = u
 		}
 	}
+	// Keep the field in sync for /about's runtime status (the transport
+	// closure captures the local variable; this is display-only).
 
 	c := &config{
 		GitHubToken: strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
@@ -119,31 +133,47 @@ func loadConfig() (*config, error) {
 			Timeout: time.Duration(timeoutSec) * time.Second,
 			// timingRT adds upstream-time accounting (#18) and local rate
 			// limiting (#16) on top of the pooled transport (#12).
-			Transport: timingRT{base: &http.Transport{
+			// Layer order (outermost first): timingRT -> retryRT -> h1 transport.
+			// retryRT gives idempotent GETs one backoff retry on network errors
+			// (issue #24); timingRT keeps rate limiting + upstream accounting
+			// outside so a retry is seen as part of the same logical call.
+			Transport: timingRT{base: defaultRetryRT(&http.Transport{
 				Proxy: func(r *http.Request) (*url.URL, error) {
-					// GitHub goes through the configured proxy (sing-box),
-					// Gitee/domestic traffic stays direct.
-					if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
-						return githubProxy, nil
+					// Per-request proxy override via context (API param ?proxy=).
+					// Default "auto": GitHub through sing-box (measured 35x
+					// faster than the direct international link), Gitee direct.
+					switch proxyModeFrom(r.Context()) {
+					case "direct":
+						return nil, nil
+					case "on":
+						if githubProxy != nil {
+							return githubProxy, nil
+						}
+						return nil, nil
+					default: // auto
+						if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
+							return githubProxy, nil
+						}
+						return nil, nil
 					}
-					return nil, nil
 				},
 				MaxIdleConns:          200,
 				MaxIdleConnsPerHost:   32,
 				MaxConnsPerHost:       64,
 				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   5 * time.Second,
+				TLSHandshakeTimeout:   time.Duration(tlsHandshakeSec) * time.Second,
 				ResponseHeaderTimeout: 20 * time.Second,
-				// NOTE: deliberately NOT enabling HTTP/2. Tested live
-				// (2026-12-05): h2 multiplexes concurrent 1MB transfers onto
-				// one TCP connection and GitHub's flow control stalls them
-				// ("timeout awaiting response headers" at 20-30s). HTTP/1.1
-				// gives each concurrent transfer its own pooled connection —
-				// the right shape for large-payload fan-out. Small-request
-				// handshake cost is already amortized by the pool.
-			}},
+				// HTTP/2 explicitly disabled: a nil TLSNextProto makes net/http
+				// auto-enable h2, contradicting the old comment. Setting an
+				// empty map really turns it off (issue #24). Live test 2026-12-05:
+				// h2 multiplexes concurrent 1MB transfers onto one connection
+				// and GitHub flow control stalls them ("timeout awaiting
+				// response headers"). HTTP/1.1 pool is correct for fan-out.
+				TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+			})},
 		},
 	}
+	c.githubProxyURL = githubProxy
 	if err := c.reloadTokens(); err != nil {
 		return nil, err
 	}

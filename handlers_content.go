@@ -45,11 +45,14 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Raw media type on GitHub (raw=true): the server uplink to GitHub is
-	// transfer-bound, and base64 JSON inflates every read by ~33%. Gitee has
-	// no raw media type — fetchFile falls back to JSON there. sha is
-	// best-effort from the write-path cache in raw mode.
-	sha, size, plain, status, ferr := s.fetchFile(r.Context(), platform, owner, repo, filePath, branch, token, true)
+	// Default raw on GitHub: the uplink is transfer-bound and base64 JSON
+	// inflates every read ~33%. But raw has no JSON envelope → no real sha,
+	// which breaks expected_sha optimistic locking (issue #25). ?sha=1 opts
+	// into JSON mode for callers that need the lock credential, at the cost
+	// of the extra bytes. Gitee has no raw media type, always JSON.
+	wantSHA := strings.EqualFold(strings.TrimSpace(q.Get("sha")), "1")
+	useRaw := !wantSHA
+	sha, size, plain, status, ferr := s.fetchFile(r.Context(), platform, owner, repo, filePath, branch, token, useRaw)
 	s.cfg.audit(rid, fp, platform, "GET", filePath, status, "read")
 	if ferr != nil {
 		if status == http.StatusNotFound {

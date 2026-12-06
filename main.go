@@ -48,6 +48,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/about", s.handleAbout)
 	mux.HandleFunc("/manifest", s.handleManifest)
 	mux.HandleFunc("/proxy", s.handleProxy)
 	mux.HandleFunc("/commit", s.handleCommit)
@@ -61,12 +62,14 @@ func main() {
 	mux.HandleFunc("/hooks/", s.handleHook)
 	mux.HandleFunc("/events", s.handleEvents)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "use /manifest to discover capabilities; known: /health /read /batch-read /commit /batch-commit /append /proxy /changes /search /events /metrics /hooks/{platform}")
+		writeErr(w, http.StatusNotFound, "call GET /about for the full guide, or /manifest for parameter schemas")
 	})
 
 	// Issue #19: version the API. Additive-only policy — new endpoints get
 	// new paths, existing params grow optional fields only.
-	handler := apiVersionHeader(s.metricsMiddleware(mux))
+	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
+	// context so each call can pick its upstream route (round 4).
+	handler := apiVersionHeader(s.metricsMiddleware(proxyModeMiddleware(mux)))
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)

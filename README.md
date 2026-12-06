@@ -37,7 +37,8 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 
 | 端点 | 干什么 |
 |---|---|
-| `GET /read` | 读文件，服务端解码返回明文（GitHub 走 raw media type 省 33% 字节） |
+| `GET /about` | **一次返回项目全手册**（铁律、记忆结构、端点速查、错误处理、实时配置）——Agent 会话开始调它，记忆区不用再塞长提示词 |
+| `GET /read` | 读文件返回明文（GitHub 默认 raw 省 33% 字节；`?sha=1` 走 JSON 模式返回真实 sha 供乐观锁） |
 | `POST /commit` | 写文件：传明文，服务端编码+查 sha；支持 `expected_sha` 乐观锁（409 冲突） |
 | `POST /append` | 追加日志：同路径串行、换行规范化，响应带 `line_start`/`total_lines` |
 | `POST /batch-read` | 一次取多文件（≤50），8 并发，partial/strict 两种失败语义 |
@@ -49,6 +50,8 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | `GET /metrics` | 运行时指标：按端点 p50/p95、proxy/upstream 拆账、429 计数 |
 | `GET /manifest` | 全部端点与参数 schema 的自描述文档 |
 | `GET /health` | 健康检查（含 token scope 分布） |
+
+**所有端点**都支持 `?proxy=auto|direct|on`（默认 auto：GitHub 走代理/Gitee 直连；direct 强制直连排障；on 强制走代理）。HTTP/2 已显式关闭，幂等 GET 网络错误自动重试一次。
 
 ## 代码结构
 
@@ -144,6 +147,7 @@ WantedBy=sockets.target
 | GitHub 5 文件原子提交 | 1 个 commit，5.5-8.7s | Git Data API 5 个串行写阶段，写延迟 ~1.15s/次 |
 | GitHub 1MB 读取 | 直连 38s（27KB/s）→ **走代理 1.1s** | `UPSTREAM_GITHUB_PROXY`，仅 api.github.com 生效 |
 | 部署重启 | **零断连** | systemd socket activation |
+| 连续 20 次 /read | 全部 200，0.30–0.58s，零 5s 超时 | TLS 12s + GET 重试 + 显式关 h2（issue #24） |
 
 ## 配置参考
 
@@ -160,6 +164,8 @@ WantedBy=sockets.target
 | `MAX_BODY_MB` | 请求体上限 | `10` |
 | `UPSTREAM_TIMEOUT_SEC` | 上游超时 | `30` |
 | `UPSTREAM_GITHUB_PROXY` | 仅 api.github.com 走的 HTTP 代理（直连慢时实测 35 倍提速） | 直连 |
+| `TLS_HANDSHAKE_TIMEOUT_SEC` | TLS 握手超时（放宽后消除抖动 502） | `12` |
+| `UPSTREAM_RETRIES` / `UPSTREAM_RETRY_BACKOFF_MS` | 幂等 GET/HEAD 网络错误重试次数与退避 | `2` / `250` |
 | `BATCH_CONCURRENCY` | 批端点并发数（≤32） | `8` |
 | `RATE_LIMIT_GITHUB_CORE` / `RATE_LIMIT_GITHUB_SEARCH` / `RATE_LIMIT_GITEE` | 本地令牌桶，格式 `rate:burst` 或 `off` | `1.4:25` / `0.4:5` / `10:20` |
 | `GITHUB_WEBHOOK_SECRET` / `GITEE_WEBHOOK_SECRET` | webhook 签名密钥（只从环境读） | 未设则 503 |
@@ -175,6 +181,8 @@ WantedBy=sockets.target
 - [x] 批量读写（/batch-read、/batch-commit 原子提交）
 - [x] 运行时指标（/metrics，proxy/upstream 拆账）
 - [ ] 失败 webhook 通知（连续失败 / 陌生 token 时推消息给运营者）
+- [x] /about 自描述全手册 + AGENT_PROMPT 精简为三行（Agent 记忆不再塞长提示词）
+- [x] 每请求 proxy 参数 + TLS 12s + 幂等 GET 重试（issue #24/#25）
 - [ ] /batch-delete（服务端串行批量删除，Contents API 删除需逐文件取 sha）
 - [ ] MCP 层（官方 go-sdk，给桌面端 Agent 用）
 

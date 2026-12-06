@@ -44,6 +44,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		},
 		"endpoints": map[string]interface{}{
 			"GET /health":   "liveness, no auth; includes token_scopes {ro:n,rw:n} and hooks_ready",
+			"GET /about":    "full operating guide in one call (rules, memory layout, endpoint quick-ref, error table, live config) — call at session start instead of keeping a long prompt; token required, no token values returned",
 			"GET /manifest": "this document, no auth required but token accepted",
 			"GET /read": map[string]interface{}{
 				"params": map[string]string{
@@ -52,6 +53,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"repo":     "string, required",
 					"path":     "file path, required, supports subdirs",
 					"branch":   "default main",
+					"sha":      "1 = JSON mode returns real sha + upstream size (needed for expected_sha); default omits it and uses lean raw mode on GitHub (sha empty)",
 				},
 				"returns": "content as plain text (server decodes base64); errors carry request_id",
 			},
@@ -165,9 +167,11 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		},
 		"limits": map[string]string{
 			"body":            fmt.Sprintf("%d MB", s.cfg.MaxBody/(1024*1024)),
+			"proxy_mode":      "any endpoint accepts ?proxy=auto|direct|on (context-level): auto=GitHub via proxy/Gitee direct, direct=force no proxy (troubleshooting), on=force proxy; invalid values fall back to auto",
+			"tls_retry":       "TLS handshake timeout env TLS_HANDSHAKE_TIMEOUT_SEC default 12s (was 5s); idempotent GET/HEAD retried once on network errors via UPSTREAM_RETRIES (default 2 tries) + UPSTREAM_RETRY_BACKOFF_MS (default 250); 4xx/5xx responses never retried. HTTP/2 explicitly disabled.",
 			"path":            "no '/'-segment equal to '..' (percent-encoded %2e%2e decoded first); no scheme; upstream host is fixed per platform",
 			"upstream_errors": "status preserved + X-Request-Id header + request_id + sanitized reason in body",
-			"rate_limit":      "local token buckets: github core 1.4/s burst 10, github search 0.4/s burst 5, gitee 10/s burst 20 (env RATE_LIMIT_*=\"rate:burst\" or \"off\"); exceeding returns 429 + retry_after_ms",
+			"rate_limit":      "local token buckets: github core 1.4/s burst 25, github search 0.4/s burst 5, gitee 10/s burst 20 (env RATE_LIMIT_*=\"rate:burst\" or \"off\"); exceeding returns 429 + retry_after_ms",
 			"sha_cache":       "write-path LRU 2000 entries TTL 5min; external push (webhook) clears the repo prefix; any 409/422 invalidates the entry; expected_sha bypasses the cache entirely",
 			"batch":           "batch windows 15s (timeout:true + completed items on elapsed); concurrency BATCH_CONCURRENCY default 8",
 		},
