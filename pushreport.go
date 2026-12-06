@@ -19,14 +19,25 @@ import (
 //
 // With the side-band-64k capability every payload starts with a band byte
 // (1 report and pack data, 2 progress, 3 errors) and the same lines travel on
-// band 1. Anything unexpected only stops the parsing; the bytes keep flowing
-// unchanged.
+// band 1. A band-1 frame may carry either ONE report line or a whole pkt-line
+// stream of them: git-http-backend (what Gitee runs, and what a stock
+// receive-pack does) packs the entire report into a single frame, observed
+// live 2026-12-06 with git 2.34:
+//
+//	002e 01 000e"unpack ok\n" 0017"ok refs/heads/main\n" 0000
+//	0036 02"error: hook declined to update refs/heads/protected\n"
+//	0041 01 000e"unpack ok\n" 002a"ng refs/heads/protected hook declined\n" 0000
+//
+// Both shapes are parsed; anything unexpected only stops the parsing, and the
+// bytes keep flowing unchanged.
 type pushReport struct {
 	rc       io.ReadCloser
 	pending  []byte
 	started  bool
 	sideband bool
 	gaveUp   bool
+	inner    []byte            // band-1 payload not yet parsed as an inner pkt-line stream
+	innerOn  bool              // a band-1 payload looked like a pkt-line stream
 	unpack   string            // "ok" or the error text
 	verdicts map[string]string // ref -> "ok" or the reason it was refused
 }
@@ -95,6 +106,57 @@ func (p *pushReport) handle(line []byte) {
 			return // progress or an error message: not part of the report
 		}
 	}
+	if p.innerOn || looksLikePktStream(line) {
+		// The frame carries a pkt-line stream: parse the lines inside it. A
+		// stream may be split across frames, so leftovers are kept.
+		p.innerOn = true
+		p.inner = append(p.inner, line...)
+		if len(p.inner) > 1<<20 {
+			p.gaveUp = true
+			p.inner, p.innerOn = nil, false
+			return
+		}
+		for len(p.inner) >= 4 {
+			size, err := strconv.ParseUint(string(p.inner[:4]), 16, 16)
+			if err != nil || (size > 0 && size < 4) || size > 65520 {
+				p.gaveUp = true // not a status report after all
+				p.inner, p.innerOn = nil, false
+				return
+			}
+			if size == 0 { // inner flush-pkt
+				p.inner = p.inner[4:]
+				continue
+			}
+			if len(p.inner) < int(size) {
+				break // wait for the rest of this line
+			}
+			p.text(p.inner[4:size])
+			p.inner = p.inner[size:]
+		}
+		if len(p.inner) == 0 {
+			p.inner = nil
+		}
+		return
+	}
+	p.text(line)
+}
+
+// looksLikePktStream reports whether a frame payload starts with a pkt-line
+// length. None of the report lines ("unpack ", "ok ", "ng ") begins with four
+// hex digits, so this cannot misread a plain line.
+func looksLikePktStream(b []byte) bool {
+	if len(b) < 4 {
+		return false
+	}
+	for _, c := range b[:4] {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *pushReport) text(line []byte) {
 	text := strings.TrimRight(string(line), "\n")
 	switch {
 	case strings.HasPrefix(text, "unpack "):

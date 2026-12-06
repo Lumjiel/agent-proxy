@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -35,8 +33,8 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		IncludeContent bool     `json:"include_content"`
 		Strict         bool     `json:"strict"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, s.cfg.MaxBody)).Decode(&req); err != nil {
-		writeErrID(w, rid, http.StatusBadRequest, "invalid json: "+err.Error())
+	if status, err := s.readJSONBody(r, &req); err != nil {
+		writeErrID(w, rid, status, err.Error())
 		return
 	}
 	if req.Platform == "" {

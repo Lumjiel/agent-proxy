@@ -117,7 +117,9 @@ func newHandler(s *server) http.Handler {
 	// new paths, existing params grow optional fields only.
 	// proxyModeMiddleware injects ?proxy=auto|direct|on into the request
 	// context so each call can pick its upstream route (round 4).
-	return apiVersionHeader(proxyModeMiddleware(mux))
+	// idemMiddleware makes a retried /commit or /append replay the first
+	// answer instead of writing twice.
+	return apiVersionHeader(proxyModeMiddleware(idemMiddleware(newIdemStore(), mux)))
 }
 
 // listener returns the systemd-passed socket when socket activation is in
