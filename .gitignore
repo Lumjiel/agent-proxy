@@ -12,6 +12,7 @@ agent-proxy
 agent-proxy.exe
 *.exe
 !gofmt.exe
+dist/
 
 # 编辑器/系统
 .idea/
