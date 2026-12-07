@@ -256,15 +256,34 @@ func TestOpsDeployAndRestart(t *testing.T) {
 
 	// Ref validation (issue #39 §1): sha / main allowed, everything else refused
 	// before any SSH is attempted.
+	//
+	// The extra rows were ported from the closed branch
+	// agent/personal-agent/39-ops-deploy-restart (PR #40), whose looser check
+	// also accepted short shas and tags. Main's check is deliberately stricter;
+	// these rows pin the difference so it cannot drift back open unnoticed.
 	for _, tc := range []struct {
 		body string
 		want int
 	}{
 		{`{"host":"sh","ref":"main"}`, http.StatusAccepted},
 		{`{"host":"sh","ref":"` + strings.Repeat("a", 40) + `"}`, http.StatusAccepted},
+		// 64-hex (sha256 repos) must pass: opsRefRe lists both widths.
+		{`{"host":"sh","ref":"` + strings.Repeat("b", 64) + `"}`, http.StatusAccepted},
+		// Short sha is refused — an agent that copies a 7-char sha from a log
+		// gets a readable 400 instead of an ambiguous checkout. This is the one
+		// behaviour that most often surprises callers, so it is pinned here.
+		{`{"host":"sh","ref":"7d75620"}`, 400},
 		{`{"host":"sh","ref":"origin/main"}`, 400},
+		{`{"host":"sh","ref":"refs/heads/main"}`, 400},
 		{`{"host":"sh","ref":"feature-x"}`, 400},
 		{`{"host":"sh","ref":"main;id"}`, 400},
+		// A range would let the server resolve refs the check never inspected.
+		{`{"host":"sh","ref":"a..b"}`, 400},
+		// Leading dash is the classic argv-injection shape.
+		{`{"host":"sh","ref":"--upload-pack=x"}`, 400},
+		// Uppercase is accepted after normalisation: MAIN == main. Pinned so a
+		// future strictness change is a conscious one.
+		{`{"host":"sh","ref":"MAIN"}`, http.StatusAccepted},
 		{`{"host":"sh","ref":""}`, 400},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
