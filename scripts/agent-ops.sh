@@ -70,7 +70,9 @@ case "$ACTION" in
     export PATH=$PATH:/usr/local/go/bin
     cd "$APP_DIR" || die "source dir missing"
     OLD_VER=$(systemctl show -p ExecMainVersion --value agent-proxy 2>/dev/null || echo unknown)
-    git fetch -q origin main || die "git fetch failed"
+    # GitHub is slow from this network without a proxy (issue #22): reuse
+    # the same local sing-box the agent-proxy process uses.
+    https_proxy=http://127.0.0.1:7890 git fetch -q origin main || die "git fetch failed"
     if [ "$REF" = "main" ]; then REF=origin/main; fi
     # The ref must resolve to a fetched object; also require it to be an
     # ancestor of origin/main so only merged, CI-tested code can deploy.

@@ -219,6 +219,44 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 	if sshBin == "" {
 		sshBin = "ssh"
 	}
+
+	// restart and deploy are fire-and-forget: they restart the very process
+	// answering this request (when the target is the proxy host), so a
+	// synchronous response can never survive the action — the client saw a
+	// stale-connection retry hit the NEW process, which may not even have
+	// /ops. Return 202 at once; the ssh session runs independently (sshd is
+	// not affected by the restart) and the script's log line, joinable by
+	// request_id, is the authoritative record. The client polls /health.
+	if action == "restart" || action == "deploy" {
+		go func() {
+			cmd := exec.Command(sshBin, args...)
+			var out, errOut bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &errOut
+			exit := 0
+			if err := cmd.Run(); err != nil {
+				if ee, ok := err.(*exec.ExitError); ok {
+					exit = ee.ExitCode()
+				} else {
+					exit = -1
+				}
+			}
+			s.cfg.opsAudit(rid, source, fp, alias, action, params, exit, int64(time.Since(start).Milliseconds()))
+			if exit != 0 {
+				s.cfg.notify(alert{
+					Event: "ops_failed", Verdict: "failed",
+					TokenFP: fp, SourceApp: source,
+					Text: oneLine(fmt.Sprintf("ops %s on %s failed (exit %d): %s %s", action, alias, exit, out.String(), errOut.String()), 4000),
+					key:  "ops_failed|" + alias + "|" + rid,
+				})
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
+			"ok": true, "accepted": true, "request_id": rid, "host": alias, "action": action,
+			"note": "running in the background; poll GET /health (deploy changes the version field) and match this request_id in the ops logs on both sides",
+		})
+		return
+	}
+
 	cmd := exec.Command(sshBin, args...)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut

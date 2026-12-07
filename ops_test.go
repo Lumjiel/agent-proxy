@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func opsTestConfig(t *testing.T, tokens map[string]tokenScope, binds map[string]string) *config {
@@ -249,8 +250,8 @@ func TestOpsDeployAndRestart(t *testing.T) {
 		body string
 		want int
 	}{
-		{`{"host":"sh","ref":"main"}`, 200},
-		{`{"host":"sh","ref":"` + strings.Repeat("a", 40) + `"}`, 200},
+		{`{"host":"sh","ref":"main"}`, http.StatusAccepted},
+		{`{"host":"sh","ref":"` + strings.Repeat("a", 40) + `"}`, http.StatusAccepted},
 		{`{"host":"sh","ref":"origin/main"}`, 400},
 		{`{"host":"sh","ref":"feature-x"}`, 400},
 		{`{"host":"sh","ref":"main;id"}`, 400},
@@ -262,10 +263,11 @@ func TestOpsDeployAndRestart(t *testing.T) {
 			}
 		})
 	}
-	// restart passes a service through.
-	if resp := post("/ops/restart", `{"host":"sh","service":"agent-proxy"}`); resp.StatusCode != 200 {
-		t.Errorf("restart: status = %d, want 200", resp.StatusCode)
+	// restart is also fire-and-forget (it restarts the answering process).
+	if resp := post("/ops/restart", `{"host":"sh","service":"agent-proxy"}`); resp.StatusCode != http.StatusAccepted {
+		t.Errorf("restart: status = %d, want 202", resp.StatusCode)
 	}
+	time.Sleep(500 * time.Millisecond) // let the fake-ssh goroutines record argv
 
 	// Payloads reach the fake ssh with positional args and no shell.
 	argvBytes, err := os.ReadFile(log)
