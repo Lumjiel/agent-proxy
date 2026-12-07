@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""status.py — one screen of ground truth for this relay (issue #45).
+
+Why this exists: the truth lives in four places that drift apart — the git
+branch, the version a running server reports, the state of the issues, and the
+branches nobody opened a PR for. Keeping any of that in a hand-written page
+means it is wrong within a day. So this script maintains nothing: every line is
+derived from the proxy (GET /health) and the platform (via POST /proxy), and it
+writes no file and changes no state.
+
+    ./scripts/status.py            # human view
+    ./scripts/status.py --json     # machine view
+    ./scripts/status.py --check    # exit 1 when something drifted
+
+Exit codes: 0 clean, 1 drift found (--check only), 2 the probe itself failed.
+
+The token is read from PROXY_TOKEN, else ~/.agents/agent-proxy.token. It is
+never printed, never echoed in an error, and never written anywhere.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+SERVER = os.environ.get("SERVER", "https://ap.lumjiel.top").rstrip("/")
+REPO = os.environ.get("REPO", "Lumjiel/agent-proxy")
+OWNER, NAME = REPO.split("/", 1)
+CLAIM_PREFIX = "claim:"
+
+
+def token() -> str:
+    t = os.environ.get("PROXY_TOKEN", "").strip()
+    if t:
+        return t
+    path = os.path.expanduser("~/.agents/agent-proxy.token")
+    try:
+        with open(path) as f:
+            t = f.read().strip()
+    except OSError:
+        die("no token: set PROXY_TOKEN or create " + path)
+    if not t:
+        die("token file is empty: " + path)
+    return t
+
+
+def die(msg: str) -> None:
+    print("status: " + msg, file=sys.stderr)
+    raise SystemExit(2)
+
+
+class Proxy:
+    def __init__(self, tok: str) -> None:
+        self.tok = tok
+
+    def get(self, path: str, params: dict | None = None):
+        return self._call("GET", path, params)
+
+    def _call(self, method: str, path: str, params: dict | None = None, body=None):
+        payload = json.dumps({
+            "platform": "github", "method": method, "path": path,
+            "params": params or {}, "body": body,
+        }).encode()
+        req = urllib.request.Request(
+            SERVER + "/proxy", data=payload,
+            headers={"Authorization": "Bearer " + self.tok,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=45) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            # The status code is the useful part; the body may quote upstream
+            # text, so it is clipped and never includes our own token.
+            detail = e.read(300).decode("utf-8", "replace")
+            die(f"{method} {path} -> {e.code} {detail[:160]}")
+        except urllib.error.URLError as e:
+            die(f"{method} {path} unreachable: {e.reason}")
+
+    def health(self):
+        req = urllib.request.Request(SERVER + "/health",
+                                     headers={"Authorization": "Bearer " + self.tok})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.load(r)
+        except (urllib.error.HTTPError, urllib.error.URLError) as e:
+            die(f"GET /health failed: {e}")
+
+
+def short(sha: str | None) -> str:
+    return (sha or "")[:7]
+
+
+def when(iso: str | None) -> str:
+    if not iso:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return iso[:16]
+    delta = (datetime.now(timezone.utc) - dt).total_seconds()
+    if delta < 3600:
+        return f"{int(delta // 60)} 分钟前"
+    if delta < 86400:
+        return f"{int(delta // 3600)} 小时前"
+    return f"{int(delta // 86400)} 天前"
+
+
+def collect() -> dict:
+    p = Proxy(token())
+    out: dict = {}
+
+    h = p.health()
+    out["live"] = {
+        "version": h.get("version", "?"),
+        "tokens": h.get("token_count"),
+        "scopes": h.get("token_scopes", {}),
+        "ok": h.get("status") == "ok",
+    }
+
+    head = p.get(f"/repos/{OWNER}/{NAME}/commits/main")
+    out["main"] = {"sha": head.get("sha"), "at": head["commit"]["committer"]["date"],
+                   "subject": head["commit"]["message"].splitlines()[0][:70]}
+
+    # How far behind is production? Walk the recent history once and look for
+    # the live version in it. A version that is not in the window is reported
+    # as unknown rather than guessed.
+    live = out["live"]["version"]
+    behind = None
+    if live and live != "?" and not out["main"]["sha"].startswith(live):
+        hist = p.get(f"/repos/{OWNER}/{NAME}/commits", {"sha": "main", "per_page": "30"})
+        shas = [c["sha"] for c in hist]
+        if any(s.startswith(live) for s in shas):
+            behind = next(i for i, s in enumerate(shas) if s.startswith(live))
+    out["drift_commits"] = behind  # None = same or unknown
+
+    runs = p.get(f"/repos/{OWNER}/{NAME}/actions/runs", {"per_page": "5"})
+    out["runs"] = [{"name": r.get("name"), "event": r.get("event"),
+                    "conclusion": r.get("conclusion"), "sha": short(r.get("head_sha")),
+                    "at": r.get("created_at")} for r in runs.get("workflow_runs", [])]
+
+    branches = p.get(f"/repos/{OWNER}/{NAME}/branches", {"per_page": "100"})
+    names = [b["name"] for b in branches]
+    pulls = p.get(f"/repos/{OWNER}/{NAME}/pulls", {"state": "all", "per_page": "100"})
+    # Three states, not two. A branch whose PR was closed without merging is
+    # the dangerous one: it looks pending to anyone who greps branches, but
+    # nobody is going to merge it — as #40/#39 was.
+    open_pr = {pr["head"]["ref"] for pr in pulls if pr["state"] == "open"}
+    merged = {pr["head"]["ref"] for pr in pulls if pr.get("merged_at")}
+    abandoned = sorted({pr["head"]["ref"] for pr in pulls
+                        if pr["state"] == "closed" and not pr.get("merged_at")})
+    out["branches"] = {
+        "total": len(names),
+        "active": sorted(n for n in names if n in open_pr),
+        "abandoned": [n for n in abandoned if n in names],
+        "orphans": [n for n in names if n != "main" and n not in open_pr
+                    and n not in merged and n not in abandoned],
+    }
+
+    issues = p.get(f"/repos/{OWNER}/{NAME}/issues",
+                   {"state": "open", "per_page": "50"})
+    rows = []
+    for i in issues:
+        if "pull_request" in i:
+            continue
+        labels = [l["name"] for l in i.get("labels", [])]
+        rows.append({
+            "number": i["number"],
+            "title": i["title"][:58],
+            "claims": [l[len(CLAIM_PREFIX):] for l in labels if l.startswith(CLAIM_PREFIX)],
+            "approved": "approved" in labels,
+            "updated": i.get("updated_at"),
+        })
+    out["issues"] = sorted(rows, key=lambda r: r["number"])
+    return out
+
+
+def drift(d: dict) -> list[str]:
+    bad = []
+    if d["drift_commits"]:
+        bad.append(f"线上落后 main {d['drift_commits']} 个提交")
+    elif d["drift_commits"] is None and d["live"]["version"] not in ("?", "") \
+            and not d["main"]["sha"].startswith(d["live"]["version"]):
+        bad.append("线上版本不在 main 最近 30 个提交里（可能是别的分支构建的）")
+    # A red pull_request run is the gate doing its job, not drift; only a red
+    # run on a push to a protected branch means the default branch is broken.
+    for r in d["runs"]:
+        if r["conclusion"] == "failure" and r["event"] == "push":
+            bad.append(f"main 上的 CI 红过：{r['name']} @ {r['sha']}（{when(r['at'])}）")
+    for o in d["branches"]["orphans"]:
+        bad.append(f"孤儿分支（从未开 PR）：{o}")
+    for a in d["branches"]["abandoned"]:
+        bad.append(f"残留分支（PR 已关未合，分支还在）：{a}")
+    for i in d["issues"]:
+        if i["approved"] and not i["claims"]:
+            bad.append(f"#{i['number']} 已批准但没人认领")
+        if len(i["claims"]) > 1:
+            bad.append(f"#{i['number']} 被多方同时认领：{', '.join(i['claims'])}")
+    return bad
+
+
+def render(d: dict) -> None:
+    live = d["live"]
+    scopes = ", ".join(f"{k} {v}" for k, v in sorted(live["scopes"].items()))
+    print(f"线上     {live['version']}  {'' if live['ok'] else '(health 异常)'}  "
+          f"token {live['tokens']}（{scopes}）")
+    m = d["main"]
+    same = m["sha"].startswith(live["version"])
+    gap = "" if same else (f"  ← 线上落后 {d['drift_commits']} 个提交"
+                           if d["drift_commits"] else "  ← 与线上不一致")
+    print(f"main     {short(m['sha'])} {m['subject']}{gap}")
+
+    runs = d["runs"]
+    if runs:
+        def mark(r):
+            icon = {"success": "绿", "failure": "红"}.get(r["conclusion"], r["conclusion"])
+            return f"{r['event']}@{r['sha']}={icon}"
+        print(f"CI       最近 {len(runs)} 次：" + "  ".join(mark(r) for r in runs[:5]))
+        blocked = sum(1 for r in runs if r["conclusion"] == "failure" and r["event"] == "pull_request")
+        if blocked:
+            print(f"         其中 PR 门禁拦截 {blocked} 次")
+    else:
+        print("CI       没有运行记录")
+
+    b = d["branches"]
+    extra = []
+    if b["active"]:
+        extra.append(f"活跃 {len(b['active'])}")
+    if b["abandoned"]:
+        extra.append(f"残留 {len(b['abandoned'])}")
+    if b["orphans"]:
+        extra.append(f"孤儿 {len(b['orphans'])}")
+    print(f"分支     {b['total']} 个" + ("（" + "，".join(extra) + "）" if extra else "，干净"))
+    for a in b["abandoned"][:5]:
+        print(f"           · {a}（PR 已关未合，分支还在——要么合要么删）")
+    for o in b["orphans"][:5]:
+        print(f"           · {o}（从未开 PR）")
+
+    print(f"issue    {len(d['issues'])} 个 open")
+    for i in d["issues"]:
+        who = ", ".join(i["claims"]) if i["claims"] else "无人认领"
+        flag = "已批准" if i["approved"] else "待批"
+        print(f"           #{i['number']:<3} {i['title']}  [{flag} · {who}]")
+
+    bad = drift(d)
+    if bad:
+        print("漂移     " + str(len(bad)) + " 处")
+        for x in bad:
+            print("           ! " + x)
+    else:
+        print("漂移     无")
+
+
+def main(argv: list[str]) -> int:
+    d = collect()
+    if "--json" in argv:
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+    else:
+        render(d)
+    if "--check" in argv:
+        return 1 if drift(d) else 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

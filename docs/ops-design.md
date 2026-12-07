@@ -286,3 +286,24 @@ authorized_keys 中均带 command="/usr/local/bin/agent-ops.sh" 前缀。
 - `deploy` / `restart` 写操作动作（需 ref 校验 + 失败回滚）
 - SSH CA 短期证书（进阶项）
 - 按机拆分不同 SSH key（横向隔离）
+
+## 十二、状态对账（scripts/status.py，issue #45）
+
+掌握感丢失的机制不是项目变大，而是真相分散在四处且无人对账：git 的 main、线上 `/health` 的 version、issue 的完成状态、分支列表。任何手写清单一天内就会失真，所以这个脚本**不维护任何清单**，每次从 `/health` 与 `/proxy` 现算：
+
+```bash
+./scripts/status.py           # 一屏：线上版本 / main / CI / 分支 / issue / 漂移
+./scripts/status.py --json    # 机器可读
+./scripts/status.py --check   # 有漂移退出码 1（给定时任务用）
+```
+
+四类判断，都是实测踩过的：
+
+| 判据 | 为什么 | 实例 |
+|---|---|---|
+| 线上 version ≠ main 短 sha | 代码跑在运营前面 | 2026-12-07 线上 `f391b9c` 落后 main 1 个提交 |
+| **残留分支**（PR 已关未合、分支还在） | 看起来「待合」，实际没人会合；还会持续拉红 CI | `agent/personal-agent/39-ops-deploy-restart`（PR #40 已关未合） |
+| 孤儿分支（从未开 PR） | 与残留同类，区别只是连 PR 都没走 | — |
+| `pull_request` 上的红 | **不算漂移**：那是门禁在干活，只记为「拦截 N 次」 | `3d1cddd` 故意缺 trailer 被 `protocol-gate` 拦下 |
+
+令牌只从 `PROXY_TOKEN` 或 `~/.agents/agent-proxy.token` 读，不打印、不入日志、不写文件；脚本纯只读。
