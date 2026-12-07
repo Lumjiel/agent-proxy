@@ -5,6 +5,8 @@ package main
 // source registry itself. Each case maps to an acceptance item.
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -294,5 +296,85 @@ func TestAttributionKeysOffTheTokenOnly(t *testing.T) {
 	// An unregistered token yields nothing, even for a write.
 	if _, ok := cfg.sourceForRequest(hashToken("tok-b")); ok {
 		t.Error("an unregistered token resolved to a source")
+	}
+}
+
+// Real git compresses receive-pack bodies with gzip; the guard must see
+// through it, and the platform must still receive exactly what the client
+// sent (found live: the plain-body tests passed while every real push
+// sailed through, because parsePushCommands used to bail on any
+// Content-Encoding).
+func TestAGzippedPushToAProtectedBranchIsStillRefused(t *testing.T) {
+	up := newFakeGitHost(t, http.StatusOK)
+	up.reply = func([]byte) []byte { return pushStatusReport(false, "unpack ok", "ok refs/heads/main") }
+	sink := newAlertSink(t)
+	cfg := testConfig(t, map[string]string{"tok-rw": "rw"})
+	writeSources(t, cfg, hashToken("tok-rw")+" claude-code-ios iPhone 17 Pro")
+	p := proxyWithSource(t, sink, cfg, up)
+
+	raw := pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/main")
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	hdr := pushHeaders("")
+	hdr["Content-Encoding"] = "gzip"
+	resp := doReq(t, http.MethodPost, p.URL+"/git/github/acme/demo.git/git-receive-pack", hdr, buf.Bytes())
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want the relay's 403 despite the compressed body", resp.StatusCode)
+	}
+	if !strings.Contains(bodyOf(t, resp), "refs/heads/main is protected") {
+		t.Errorf("the error must name the protected ref, got: %s", bodyOf(t, resp))
+	}
+	if got := up.count(); got != 0 {
+		t.Errorf("the platform saw %d requests from a compressed push", got)
+	}
+	a := sink.await(t, 1)[0]
+	if a["event"] != "push_refused" {
+		t.Errorf("alert event = %v, want push_refused", a["event"])
+	}
+
+	// Forwarding fidelity: a compressed push to an unprotected branch must
+	// hand the platform a byte-identical inflated body.
+	ok := pushBody(zeroOID + " " + strings.Repeat("b", 40) + " refs/heads/agent/x/1")
+	buf.Reset()
+	zw = gzip.NewWriter(&buf)
+	zw.Write(ok)
+	zw.Close()
+	resp = doReq(t, http.MethodPost, p.URL+"/git/github/acme/demo.git/git-receive-pack", hdr, buf.Bytes())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("feature-branch gzip push: status = %d, body = %s, want 200", resp.StatusCode, bodyOf(t, resp))
+	}
+	// The fake host saw every git-receive-pack body; the last one is the
+	// feature-branch push and must match the inflated bytes.
+	forwarded := up.last().body
+	if !bytes.Equal(forwarded, ok) {
+		t.Errorf("the platform received %d bytes, want the %d inflated bytes byte for byte", len(forwarded), len(ok))
+	}
+}
+
+// A body that claims gzip but is not one must still reach the platform
+// untouched, byte for byte.
+func TestAFakeGzipBodyIsForwardedUntouched(t *testing.T) {
+	up := newFakeGitHost(t, http.StatusOK)
+	cfg := testConfig(t, map[string]string{"tok-rw": "rw"})
+	// Protection on, but the ref is unprotected: the push must go through.
+	cfg.ProtectedBranches = []string{"main"}
+	writeSources(t, cfg, hashToken("tok-rw")+" claude-code-ios iPhone")
+	p := proxyWithSource(t, nil, cfg, up)
+
+	body := pushBody(zeroOID + " " + strings.Repeat("c", 40) + " refs/heads/agent/x/2")
+	resp := doReq(t, http.MethodPost, p.URL+"/git/github/acme/demo.git/git-receive-pack",
+		map[string]string{"Authorization": "Basic " + basicAuth("git", "tok-rw"), "Content-Encoding": "gzip"}, body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if !bytes.Equal(up.last().body, body) {
+		t.Errorf("the platform received %d bytes, want the original %d byte for byte", len(up.last().body), len(body))
 	}
 }

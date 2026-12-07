@@ -155,8 +155,8 @@ func TestPushParsingFailsOpen(t *testing.T) {
 		name, encoding string
 		body           []byte
 	}{
-		// The fake platform still answers with a verdict for the ref it can
-		// read in the raw bytes, so this one produces an alert.
+		// Real git sends receive-pack bodies gzip-compressed; the parser
+		// inflates and reads them now, so this one reports the true action.
 		{"compressed request", "gzip", pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/feature")},
 		{"not pkt-line data", "", []byte("this is not a pkt-line stream")},
 		{"length longer than the body", "", []byte("00a4too short")},
@@ -185,8 +185,12 @@ func TestPushParsingFailsOpen(t *testing.T) {
 			t.Errorf("%s: the platform's verdict should still be reported", tc.name)
 		}
 		for _, x := range raw {
-			if action := x.(map[string]interface{})["action"]; action != "unknown" {
-				t.Errorf("%s: an action was claimed for a request that could not be parsed: %v", tc.name, x)
+			m := x.(map[string]interface{})
+			// A compressed request parses now, so its create action is known;
+			// truly unparsable bodies must not claim one.
+			known := tc.encoding == "gzip"
+			if action := m["action"]; (action == "unknown") == known {
+				t.Errorf("%s: action = %v, want known=%v", tc.name, action, known)
 			}
 		}
 	}

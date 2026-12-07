@@ -170,9 +170,17 @@ func (s *server) relayGit(w http.ResponseWriter, rc *http.ResponseController, r 
 		return http.StatusBadGateway, "bad-upstream-url", false
 	}
 	// Keep the client's Content-Length: a sized body must stay sized (it may
-	// be several hundred MB and must never be buffered here).
-	out.ContentLength = r.ContentLength
+	// be several hundred MB and must never be buffered here). An inflated
+	// body is the exception — parsePushCommands deflated a gzip push — so it
+	// goes out chunked and without the Content-Encoding header.
+	_, inflated := r.Body.(inflatedBody)
+	if !inflated {
+		out.ContentLength = r.ContentLength
+	}
 	for _, h := range []string{"Content-Type", "Content-Encoding", "Accept", "Git-Protocol"} {
+		if inflated && h == "Content-Encoding" {
+			continue
+		}
 		if v := r.Header.Get(h); v != "" {
 			out.Header.Set(h, v)
 		}
