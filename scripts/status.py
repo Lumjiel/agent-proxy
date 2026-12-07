@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 import urllib.error
 import urllib.parse
@@ -179,6 +180,16 @@ def collect() -> dict:
     return out
 
 
+def stale(iso: str | None, days: int) -> bool:
+    if not iso:
+        return False
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc) - dt).total_seconds() > days * 86400
+
+
 def drift(d: dict) -> list[str]:
     bad = []
     if d["drift_commits"]:
@@ -196,8 +207,11 @@ def drift(d: dict) -> list[str]:
     for a in d["branches"]["abandoned"]:
         bad.append(f"残留分支（PR 已关未合，分支还在）：{a}")
     for i in d["issues"]:
-        if i["approved"] and not i["claims"]:
-            bad.append(f"#{i['number']} 已批准但没人认领")
+        # Approved-but-unclaimed only matters once it is clearly stalled:
+        # right after approval it is simply "not started yet", and flagging
+        # that turns the page into the noise it is meant to remove.
+        if i["approved"] and not i["claims"] and stale(i["updated"], days=3):
+            bad.append(f"#{i['number']} 已批准但 3 天没人认领")
         if len(i["claims"]) > 1:
             bad.append(f"#{i['number']} 被多方同时认领：{', '.join(i['claims'])}")
     return bad
@@ -267,4 +281,11 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # Piping into head/grep is the normal way to use this: without SIG_DFL the
+    # interpreter turns the reader's early exit into a BrokenPipeError traceback
+    # that looks like the tool is broken.
+    try:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    except (AttributeError, ValueError):  # not POSIX, or not the main thread
+        pass
     raise SystemExit(main(sys.argv[1:]))
