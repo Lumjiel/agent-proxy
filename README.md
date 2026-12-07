@@ -199,6 +199,26 @@ ALERT_WEBHOOK_FORMAT=feishu        # json（默认）| feishu | wecom | dingtalk
 
 部署时给每个 APP 发独立 token 并登记来源；改完两个文件 `kill -HUP` 一起热生效。
 
+## 服务器运维接口 `/ops`（issue #31）
+
+agent 可以通过代理在**已登记的目标服务器**上执行只读运维动作。安全边界不在代理代码里，而在每台目标服务器上：ops SSH 私钥的公钥在各机 `authorized_keys` 中带 `command="/usr/local/bin/agent-ops.sh"` 前缀——**无论发什么命令，服务器只执行这一个脚本**。加新能力改那一个脚本，代理代码零改动。详见 `docs/ops-design.md`。
+
+三层简单防护：
+
+1. **凭证隔离**：只有 `ops` scope token 能调 `/ops/*`（普通 rw token → 403；ops token 调 `/read` 等仓库接口 → 403）；token 可绑定单台主机（`<hash>:ops:<alias>`），泄露只影响一台。
+2. **SSH forced command**：`authorized_keys` 的 `command=` 强制入口，SSH 原生机制，应用层绕不过。
+3. **脚本只认 4 个动作**（现开 `logs`/`test` 两个只读）：位置参数解析（无 jq、无 eval），参数逐个校验。
+
+```text
+POST /ops/logs  {"host":"sh","lines":50,"service":"sing-box"}
+POST /ops/test  {"host":"sh","service":"sing-box"}
+→ 200 {"ok":true,"exit_code":0,"output":"...","request_id":"a1b2c3..."}
+```
+
+代理侧与目标机各写一行 JSONL（`request_id` 相同、`source_app` 相同），可双侧对账。
+
+部署一台新目标机：生成/复用 ops 密钥 → 目标机 `authorized_keys` 加 `command=` 行 → 放置 `agent-ops.sh` → 代理 `ops_hosts.txt` 加一行 `alias host port user` → `kill -HUP` → 签发 `<sha256>:ops:<alias>` token。
+
 ## 服务器加固清单
 
 代理层不限制 Agent 能做什么，所以真正要守住的只有一件事：**这台服务器是唯一持有真密钥的机器**。下面几项不减少任何便利，只保护服务器自己。清单是通用做法，没有在具体服务器上逐项验证过。

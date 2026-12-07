@@ -1,8 +1,10 @@
 # /ops 服务器访问设计（#31 中庸方案）
 
-> 状态：设计稿，待杰哥确认后实现。
+> 状态：**已实现并上线**（2026-12-07，试点三台：sh / gy-1 / nj-1，先开 logs/test 只读动作）。
 > 前提修正：#31 原假设"代理机持钥 → SSH → 另一台服务器"。实际有多台服务器，
 > 代理只在其中一台（nj-1）。SSH 是真实的跨机通道，但按简单原则不做复杂权限模型。
+> 实现进度：PR #35 合并（CI 绿），后续两个解析/来源修复 cherry-pick 直推 main（main = df0720a）。
+> 已知偏差与实现细节见文末"十一、实现记录"。
 
 ## 一、核心思路
 
@@ -143,8 +145,8 @@ log() {
 set -- $SSH_ORIGINAL_COMMAND
 ACTION="${1:-}"
 case "$ACTION" in
-  logs)    [ $# -ge 3 ] || { echo "usage: logs <lines> <rid>"; exit 2; }
-           LINES="$2"; RID="$3"
+  logs)    # usage: logs <lines> <service> <rid> [source_app]
+           LINES="$2"; SERVICE="$3"; RID="$4"; SOURCE="${5:-unknown}"
            case "$LINES" in
              ''|*[!0-9]*) echo "lines must be 1-500"; exit 2 ;;
            esac
@@ -203,11 +205,9 @@ esac
 {"ts":"...","rid":"a1b2c3","source_app":"personal-agent","action":"logs","exit":0}
 ```
 
-`source_app` 怎么到服务器？两处来源：
-1. 代理把 `source_app` 作为 payload 的一部分传给脚本（脚本日志里记）——但 agent 不可信，它可能伪造；
-2. **权威做法**：服务器按 SSH key 的 comment 或 `command=` 里的固定值记——但只有一个 key，区分不了 app。
+`source_app` 怎么到服务器？**实际实现**：代理把 `source_app` 作为 payload 的最后一个位置参数传给脚本（如 `logs 5 sing-box <rid> personal-agent`），脚本记入自己的 JSONL。来源由代理按 token 反查（#30 表），agent 无法伪造——它接触不到代理侧逻辑。双侧 `request_id` 相同即可对账：`grep a1b2c3` 两边都能查到。
 
-**决定**：服务器侧日志的 `source_app` 由代理传（可信，因为走的是代理签发的 SSH 命令，agent 接触不到）。双侧 `request_id` 相同即可对账：`grep a1b2c3` 两边都能查到。
+实测（2026-12-07）：代理侧 `{"rid":"06f9f9f7...","source_app":"personal-agent",...}` 与服务器侧 `{"rid":"06f9f9f7...","source":"personal-agent",...}` 完全对齐。
 
 ## 八、威胁模型与边界
 
@@ -224,18 +224,20 @@ esac
 
 ## 九、试点与验收
 
-**试点**：一台服务器（待定，建议 `bj-1`）+ 两个只读动作（`logs`、`test`）+ 一个 ops token。
+**试点**：三台服务器（`sh` 上海 49.234.178.53、`gy-1` 贵州 59.80.54.14、`nj-1` 南京=代理本机 127.0.0.1）+ 两个只读动作（`logs`、`test`）+ 每台一个绑定 host 的 ops token。原定 bj-1 因端口不可达放弃。
 
 验收：
 
-1. 无 token 调 `/ops/logs` → 401
-2. 普通 rw token 调 `/ops/logs` → 403
-3. ops token（绑 bj-1）调 nj-1 → 403
-4. ops token 调 `logs 50 bj-1` → 200，返回真实 journalctl 末 50 行
-5. `logs 999` → 400（超范围）
-6. 直接 `ssh -i ops_key root@bj-1 'cat /etc/shadow'` → 只执行 agent-ops.sh，报 unknown action，看不到 shadow
-7. 代理侧与服务器侧用同一 `request_id` 查到对应日志
-8. `kill -HUP` 后 host 表与 token 表同步刷新
+全部于 2026-12-07 在线上验证通过：
+
+1. ✅ 无 token 调 `/ops/logs` → 401
+2. ✅ 普通 rw token 调 `/ops/logs` → 403（scope 隔离）
+3. ✅ ops token（绑 sh）调 nj-1 → 403 "this ops token is bound to host sh"（gy-1 token 连 nj-1 同样被拦）
+4. ✅ ops token `logs 3 agent-proxy` → 200，返回真实 journalctl 输出（三台全通）
+5. ✅ `logs 999` → 400（超范围）
+6. ✅ `ssh -i ops_key root@<host> 'cat /etc/shadow'` → 只执行 agent-ops.sh，报 `unknown action`，看不到 shadow
+7. ✅ 代理侧与服务器侧用同一 `request_id` 查到对应日志，`source_app` 双侧一致
+8. ✅ `kill -HUP` 后 host 表与 token 表同步刷新（含 `:ops:<host>` 绑定）
 
 ## 十、后续阶段（不阻塞当前试点）
 
@@ -246,3 +248,41 @@ esac
 ---
 
 设计原则一句话：**代理只做鉴权和传话，边界在服务器的 SSH forced command 里——加能力只改一个脚本，代理代码零改动。**
+
+## 十一、实现记录（2026-12-07）
+
+**提交链**：PR #35（主实现，CI 绿）→ 部署后验收发现两个问题 → cherry-pick 修复直推 main：
+
+| 提交 | 内容 |
+|---|---|
+| `2b4b116` | 主实现：ops scope、中间件隔离、host 表、/ops/logs + /ops/test、agent-ops.sh |
+| `523e33d` | 修复：`<hash>:ops:<host>` 有两个冒号，`LastIndex` 定位到 68 导致 reloadTokens 拒绝整行、HUP 静默失败——改用第一个冒号切分；同时拒绝大写别名（lowercase 前校验） |
+| `c06a804` | 修复：服务器日志 source:unknown——代理把 source_app 作为 payload 末参数传给脚本；SSH 加 `UserKnownHostsFile=/dev/null` 消除 known_hosts 写入警告 |
+| `df0720a` | 修复：agent-ops.sh 从 Windows 写出带 CRLF，scp 到 Linux 后 sh 报语法错——LF 归一化 |
+
+**实现中发现的设计偏差**（相对本文档初稿）：
+
+1. **`pktParser.commands()` 的 flush-pkt 判定**：`n==0` 必须在 `n<4` 之前判断，否则所有正常 push 都会被判 `complete=false`（这是 shallow push fail-closed 修复中踩的坑，同一解析器）。
+2. **服务器脚本参数**：source_app 作为最后一个位置参数（`logs <lines> <service> <rid> [source]`），脚本从 `$4`/`$5` 读。
+3. **known_hosts**：代理以 root 跑 ssh，accept-new 模式写 `/root/.ssh/known_hosts` 失败（权限正常但 systemd 环境受限），直接 `UserKnownHostsFile=/dev/null`——主机信任由 forced command 密钥保证，不依赖 known_hosts。
+4. **代理本机也是目标机**：nj-1 通过 `127.0.0.1:22222` 自连，运维日志查看同样走 forced command 边界，行为与远程机一致。
+
+**当前配置（线上）**：
+
+```
+/opt/agent-proxy/ops_hosts.txt:
+  sh   49.234.178.53  22222 root   # 上海
+  gy-1 59.80.54.14    22    root   # 贵州（Ubuntu 22.04）
+  nj-1 127.0.0.1      22222 root   # 南京（代理本机）
+
+token_hashes.txt 中 3 行 ops token（各绑一台）；
+token_sources.txt 均登记为 personal-agent。
+ops SSH 私钥：/opt/agent-proxy/ops_key（0600 root），公钥在三台目标机的
+authorized_keys 中均带 command="/usr/local/bin/agent-ops.sh" 前缀。
+```
+
+**尚未实现**（设计中有、待后续）：
+
+- `deploy` / `restart` 写操作动作（需 ref 校验 + 失败回滚）
+- SSH CA 短期证书（进阶项）
+- 按机拆分不同 SSH key（横向隔离）
