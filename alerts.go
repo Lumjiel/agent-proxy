@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"log"
@@ -371,33 +372,87 @@ type readCloser struct {
 //	<packfile>
 //
 // The commands are plain text, so they can be read while the bytes are still
-// on their way to the platform: the body is wrapped in a buffered reader and
-// everything consumed here is replayed ahead of the rest, so the platform
-// receives the request byte for byte. Anything unexpected — a compressed
-// body, a malformed length, a shallow-clone preamble — just ends the parsing
-// with fewer or no refs; the request itself is never touched.
+// on their way to the platform: everything consumed here is replayed ahead
+// of the rest, so the platform receives the request byte for byte. Real git
+// compresses receive-pack bodies with gzip, so a compressed body is inflated
+// here and the inflated stream is spliced back in place of the compressed
+// one — the platform still gets exactly the bytes the client sent. Anything
+// unexpected — another encoding, a malformed length, a shallow-clone
+// preamble — just ends the parsing with fewer or no refs; the request itself
+// is never touched.
 func parsePushCommands(r *http.Request) []alertRef {
 	orig := r.Body
 	br := bufio.NewReaderSize(orig, 4096)
-	r.Body = readCloser{br, orig}
-	if r.Header.Get("Content-Encoding") != "" {
+	raw := &pktParser{r: br}
+	ce := strings.TrimSpace(r.Header.Get("Content-Encoding"))
+	switch {
+	case ce == "":
+		refs := raw.commands()
+		r.Body = readCloser{io.MultiReader(bytes.NewReader(raw.consumed), br), orig}
+		return refs
+	case strings.EqualFold(ce, "gzip"):
+		// Peek before committing: a failed gzip.NewReader would have eaten
+		// header bytes without anyone recording them, breaking the stream.
+		head, perr := br.Peek(2)
+		if perr == nil && head[0] == 0x1f && head[1] == 0x8b {
+			gz, err := gzip.NewReader(br)
+			if err == nil {
+				p := &pktParser{r: gz}
+				refs := p.commands()
+				// The inflated prefix we parsed, then the inflated rest; the
+				// raw tail after the gzip stream (normally nothing) comes last.
+				// The client's Content-Length described the *compressed* bytes,
+				// so it no longer holds: the relay must send this body chunked
+				// without the Content-Encoding header (inflatedBody marks both).
+				r.ContentLength = -1
+				r.Body = inflatedBody{io.MultiReader(bytes.NewReader(p.consumed), gz, br), orig}
+				return refs
+			}
+		}
+		// Claims gzip but the stream is not one: parse it as plaintext —
+		// pkt-line commands or nothing — and forward byte for byte.
+		refs := raw.commands()
+		r.Body = readCloser{io.MultiReader(bytes.NewReader(raw.consumed), br), orig}
+		return refs
+	default:
+		// Unknown encoding: parsing safely is impossible, so do not pretend.
+		r.Body = readCloser{br, orig}
 		return nil
 	}
-	var (
-		consumed []byte
-		refs     []alertRef
-	)
-	take := func(n int) ([]byte, bool) {
-		b := make([]byte, n)
-		k, err := io.ReadFull(br, b)
-		consumed = append(consumed, b[:k]...)
-		if err != nil {
-			return nil, false
-		}
-		return b, true
+}
+
+// pktParser reads pkt-line commands off a stream, remembering what it
+// consumed so the caller can splice it back in front of the undecoded rest.
+type pktParser struct {
+	r        io.Reader
+	consumed []byte
+}
+
+// inflatedBody marks a request body that parsePushCommands has already
+// deflated. relayGit checks for it to drop the client's Content-Length
+// (which described the compressed bytes) and the Content-Encoding header —
+// the platform must not try to inflate an already-inflated stream.
+type inflatedBody struct {
+	io.Reader
+	io.Closer
+}
+
+func (p *pktParser) take(n int) ([]byte, bool) {
+	b := make([]byte, n)
+	k, err := io.ReadFull(p.r, b)
+	p.consumed = append(p.consumed, b[:k]...)
+	if err != nil {
+		return nil, false
 	}
-	for len(refs) < 1000 && len(consumed) < 64*1024 {
-		hdr, ok := take(4)
+	return b, true
+}
+
+// commands parses the ref-update list: up to 1000 commands or 64 KiB,
+// stopping at the flush-pkt or at anything that is not a pkt-line stream.
+func (p *pktParser) commands() []alertRef {
+	var refs []alertRef
+	for len(refs) < 1000 && len(p.consumed) < 64*1024 {
+		hdr, ok := p.take(4)
 		if !ok {
 			break
 		}
@@ -408,7 +463,7 @@ func parsePushCommands(r *http.Request) []alertRef {
 		if n == 0 {
 			break // flush-pkt: end of the command list
 		}
-		line, ok := take(int(n) - 4)
+		line, ok := p.take(int(n) - 4)
 		if !ok {
 			break
 		}
@@ -426,9 +481,6 @@ func parsePushCommands(r *http.Request) []alertRef {
 			action = "create"
 		}
 		refs = append(refs, alertRef{Ref: f[2], Action: action})
-	}
-	if len(consumed) > 0 {
-		r.Body = readCloser{io.MultiReader(bytes.NewReader(consumed), br), orig}
 	}
 	return refs
 }
