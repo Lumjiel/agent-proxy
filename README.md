@@ -33,7 +33,7 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 - 服务器持有全部真密钥，收到请求后注入密钥、转发到 GitHub/Gitee、把结果原样返回
 - 真密钥从头到尾不进 Agent 的上下文——泄露面从"GitHub 账号"缩小到"一个可随时撤销的代理 token"
 
-代理层不拦任何操作：权限上限就是你在平台上给上游令牌配的权限。想给多大给多大。
+平台权限是上限，代理在本地下还有三道闸：**来源登记**（令牌 → APP 身份，未登记的建 issue/PR 直接 403）、**分支保护**（默认 main 禁止经代理直接 push）、**CI 协议门禁**（commit trailer 与 issue 标签校验）——详见下方「多 Agent 协作协议」。
 
 ### 最顺的用法：把服务器当 git remote
 
@@ -46,7 +46,7 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 ```
 
 - 代理 token 当 HTTP 密码用，用户名随意。令牌不要放在 `?token=` 里：会被 400 拒绝，否则它会留在 Agent 的 `.git/config` 和访问日志里
-- ro token 只能 clone / fetch / pull，rw token 才能 push；强推、删分支不做拦截，规则只来自平台（分支保护）
+- ro token 只能 clone / fetch / pull，rw token 才能 push；受保护分支（默认 main，`PROTECTED_BRANCHES` 可配）经代理直接 push 会被 403 拦下并触发告警，强推、删分支在非保护分支上仍不拦截，最终规则来自平台（分支保护）
 - 一个提交推多个文件天然原子；推送被拒就是该先 pull，不需要乐观锁和幂等键
 - 平台拒绝了服务器自己的密钥时返回 502 而不是 401，Agent 不会误以为自己的 token 坏了
 
@@ -209,12 +209,14 @@ agent 可以通过代理在**已登记的目标服务器**上执行只读运维�
 
 1. **凭证隔离**：只有 `ops` scope token 能调 `/ops/*`（普通 rw token → 403；ops token 调 `/read` 等仓库接口 → 403）；token 可绑定单台主机（`<hash>:ops:<alias>`），泄露只影响一台。
 2. **SSH forced command**：`authorized_keys` 的 `command=` 强制入口，SSH 原生机制，应用层绕不过。
-3. **脚本只认 4 个动作**（现开 `logs`/`test` 两个只读）：位置参数解析（无 jq、无 eval），参数逐个校验。
+3. **脚本只认 4 个动作**：位置参数解析（无 jq、无 eval），参数逐个校验。`logs`/`test` 全只读；`restart` 重启指定 unit；`deploy` 只对脚本内白名单的服务开放，且 ref 必须是已合并进 main 的 sha/tag——构建失败或健康检查不过自动回滚。
 
 ```text
-POST /ops/logs  {"host":"sh","lines":50,"service":"sing-box"}
-POST /ops/test  {"host":"sh","service":"sing-box"}
-→ 200 {"ok":true,"exit_code":0,"output":"...","request_id":"a1b2c3..."}
+POST /ops/logs    {"host":"sh","lines":50,"service":"sing-box"}
+POST /ops/test    {"host":"sh","service":"sing-box"}
+POST /ops/restart {"host":"nj-1","service":"agent-proxy"}        → 202，重启在后台执行
+POST /ops/deploy  {"host":"nj-1","ref":"<40 位 sha 或 main>"}    → 202，随后轮询 GET /health 看 version
+→ 200/202 {"ok":true,"exit_code":0,"output":"...","request_id":"a1b2c3..."}
 ```
 
 代理侧与目标机各写一行 JSONL（`request_id` 相同、`source_app` 相同），可双侧对账。
@@ -320,6 +322,8 @@ go test ./...
 ```
 
 覆盖认证的各种形式、只读令牌不能推、上游拒绝服务器凭据时的提示、Gitee 账户名解析失败不冻结、读取路径逐字节一致、告警的触发与冷却，以及一组端到端用例：用真的 git 客户端对着 `git-http-backend` 起的假源站做 clone、多文件提交推送、3MB 文件往返、分支、强推、删除、三种协议版本和浅克隆。没装 git 的环境会自动跳过端到端部分。
+
+> 历史里的 `[regress4]` 批量提交是回归测试对着真实仓库写入留下的产物，只用于验证写入链路，请勿当作功能提交来读。
 
 推到 GitHub 后，CI（`.github/workflows/ci.yml`）会跑同样的检查并产出 `agent-proxy-linux` 构建产物。
 
