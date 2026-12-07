@@ -147,11 +147,7 @@ func TestOpsBuildsSafeSSHArgvAndLogs(t *testing.T) {
 		t.Errorf("unexpected response: %+v", got)
 	}
 
-	// argv must be positional: key, options, target, payload — never sh -c.
-	argvBytes, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
-	}
+	argvBytes, _ := os.ReadFile(log)
 	argv := string(argvBytes)
 	if !strings.Contains(argv, "-i /fake/ops_key") || !strings.Contains(argv, "root@1.2.3.4") {
 		t.Errorf("argv missing key/target: %q", argv)
@@ -267,7 +263,19 @@ func TestOpsDeployAndRestart(t *testing.T) {
 	if resp := post("/ops/restart", `{"host":"sh","service":"agent-proxy"}`); resp.StatusCode != http.StatusAccepted {
 		t.Errorf("restart: status = %d, want 202", resp.StatusCode)
 	}
-	time.Sleep(500 * time.Millisecond) // let the fake-ssh goroutines record argv
+	// The deploy/restart ssh calls run in background goroutines; poll until
+	// both payloads are recorded (fake ssh appends, so everything is there).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		argvBytes, err := os.ReadFile(log)
+		if err == nil && strings.Contains(string(argvBytes), "deploy main") && strings.Contains(string(argvBytes), "restart agent-proxy") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake ssh did not record both payloads within 5s: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	// Payloads reach the fake ssh with positional args and no shell.
 	argvBytes, err := os.ReadFile(log)
