@@ -316,12 +316,20 @@ func (c *config) reloadTokens() error {
 	// A rejected line is never echoed: an operator who pasted a real
 	// token instead of its hash must not have it copied into the log.
 	parse := func(line string) (hash string, scope tokenScope, host string, ok bool) {
-		h := strings.ToLower(strings.TrimSpace(line))
-		if h == "" || strings.HasPrefix(h, "#") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			return "", "", "", false
 		}
+		// Aliases are lowercase by contract; reject uppercase before folding
+		// the line, otherwise "Bad_Host" would silently become "bad_host".
+		if trimmed != strings.ToLower(trimmed) {
+			return "", "", "", false
+		}
+		h := strings.ToLower(trimmed)
 		scope = scopeRW
-		if i := strings.LastIndex(h, ":"); i == 64 {
+		// Split at the FIRST colon: a bound ops token has two
+		// ("<hash>:ops:<host>"), so LastIndex would land at position 68.
+		if i := strings.IndexByte(h, ':'); i == 64 {
 			suffix := strings.TrimSpace(h[i+1:])
 			h = h[:64]
 			switch {

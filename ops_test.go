@@ -186,3 +186,48 @@ func TestOpsBuildsSafeSSHArgvAndLogs(t *testing.T) {
 		t.Errorf("audit = %v", rec)
 	}
 }
+
+func TestOpsTokenParsingWithHostBinding(t *testing.T) {
+	hash := hashToken("opstok")
+	cases := []struct {
+		line  string
+		scope tokenScope
+		host  string
+	}{
+		{hash, scopeRW, ""},
+		{hash + ":ro", scopeRO, ""},
+		{hash + ":rw", scopeRW, ""},
+		{hash + ":ops", scopeOPS, ""},
+		{hash + ":ops:sh", scopeOPS, "sh"}, // two colons: the regression
+		{hash + ":ops:my-host_1", scopeOPS, "my-host_1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.line[len(hash):], func(t *testing.T) {
+			f := filepath.Join(t.TempDir(), "tokens.txt")
+			os.WriteFile(f, []byte(tc.line+"\n"), 0o600)
+			cfg := testConfig(t, map[string]string{})
+			cfg.TokenFile = f
+			cfg.SourceFile = filepath.Join(t.TempDir(), "missing.txt")
+			cfg.OpsHostsFile = filepath.Join(t.TempDir(), "missing.txt")
+			if err := cfg.reloadTokens(); err != nil {
+				t.Fatalf("reloadTokens(%q): %v", tc.line, err)
+			}
+			if got := cfg.TokenCache[hash]; got != tc.scope {
+				t.Errorf("scope = %q, want %q", got, tc.scope)
+			}
+			if got := cfg.OpsTokenHost[hash]; got != tc.host {
+				t.Errorf("bound host = %q, want %q", got, tc.host)
+			}
+		})
+	}
+	// Bad inputs must be refused, never silently ignored.
+	for _, bad := range []string{hash + ":ops:Bad_Host", hash + ":ops:", hash + ":ops:sh:extra", hash + ":bogus"} {
+		f := filepath.Join(t.TempDir(), "tokens.txt")
+		os.WriteFile(f, []byte(bad+"\n"), 0o600)
+		cfg := testConfig(t, map[string]string{})
+		cfg.TokenFile = f
+		if err := cfg.reloadTokens(); err == nil {
+			t.Errorf("accepted bad line %q", bad)
+		}
+	}
+}
