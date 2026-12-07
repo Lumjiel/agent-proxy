@@ -35,3 +35,24 @@ jobs:
           name: agent-proxy-linux
           path: agent-proxy-linux
           if-no-files-found: error
+
+  protocol-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # base..head needs the merge base
+      - name: trailer / source / approval gate
+        env:
+          REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x scripts/protocol-gate.sh
+          ./scripts/protocol-gate.sh \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}"
