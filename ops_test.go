@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,7 +44,8 @@ func fakeSSH(t *testing.T) (string, string) {
 		script = "@echo off\r\necho %* > \"" + log + "\"\r\necho fake journal output\r\nexit /b 0\r\n"
 	} else {
 		bin = filepath.Join(dir, "fake-ssh")
-		script = "#!/bin/sh\nprintf '%s\\n' \"$*\" > " + log + "\necho fake journal output\nexit 0\n"
+		// append: a test may fire several ops calls and wants every argv
+		script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\necho fake journal output\nexit 0\n"
 	}
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -53,7 +55,12 @@ func fakeSSH(t *testing.T) (string, string) {
 
 func opsPost(t *testing.T, p *httptest.Server, tok, body string) *http.Response {
 	t.Helper()
-	return doReq(t, http.MethodPost, p.URL+"/ops/logs",
+	return opsPostAt(t, p, tok, "/ops/logs", body)
+}
+
+func opsPostAt(t *testing.T, p *httptest.Server, tok, path, body string) *http.Response {
+	t.Helper()
+	return doReq(t, http.MethodPost, p.URL+path,
 		map[string]string{"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
 		[]byte(body))
 }
@@ -184,6 +191,99 @@ func TestOpsBuildsSafeSSHArgvAndLogs(t *testing.T) {
 	}
 	if rec["source_app"] != "personal-agent" || rec["host"] != "sh" || rec["action"] != "logs" || rec["exit_code"] != float64(0) {
 		t.Errorf("audit = %v", rec)
+	}
+}
+
+func TestOpsDeployRefValidation(t *testing.T) {
+	cfg := opsTestConfig(t, map[string]tokenScope{"opstok": scopeOPS}, nil)
+	sshBin, _ := fakeSSH(t)
+	cfg.OpsSSHPath = sshBin
+	p := newTestProxy(t, cfg)
+
+	cases := []struct {
+		name, body string
+		want       int
+	}{
+		{"good short sha", `{"host":"sh","service":"agent-proxy","ref":"7d75620"}`, 200},
+		{"good full sha", `{"host":"sh","service":"agent-proxy","ref":"7d75620abcabcabcabcabcabcabcabcabcabcab"}`, 200},
+		{"good tag", `{"host":"sh","service":"agent-proxy","ref":"v1.2-rc_1"}`, 200},
+		{"empty ref", `{"host":"sh","service":"agent-proxy"}`, 400},
+		{"origin variant has a slash", `{"host":"sh","service":"agent-proxy","ref":"origin/main"}`, 400},
+		{"refs variant has a slash", `{"host":"sh","service":"agent-proxy","ref":"refs/heads/x"}`, 400},
+		{"leading dash", `{"host":"sh","service":"agent-proxy","ref":"--upload-pack"}`, 400},
+		{"revision range", `{"host":"sh","service":"agent-proxy","ref":"a..b"}`, 400},
+		{"command chars", `{"host":"sh","service":"agent-proxy","ref":"x;id"}`, 400},
+		{"too long", fmt.Sprintf(`{"host":"sh","service":"agent-proxy","ref":"%s"}`, strings.Repeat("a", 65)), 400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := opsPostAt(t, p, "opstok", "/ops/deploy", tc.body)
+			if resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d: %s", resp.StatusCode, tc.want, bodyOf(t, resp))
+			}
+		})
+	}
+}
+
+func TestOpsDeployAndRestartPayloadsAndAudit(t *testing.T) {
+	sshBin, log := fakeSSH(t)
+	cfg := opsTestConfig(t, map[string]tokenScope{"opstok": scopeOPS}, nil)
+	cfg.OpsSSHPath = sshBin
+	sf := filepath.Join(t.TempDir(), "sources.txt")
+	os.WriteFile(sf, []byte(hashToken("opstok")+" personal-agent\n"), 0o600)
+	cfg.SourceFile = sf
+	cfg.reloadSources()
+	p := newTestProxy(t, cfg)
+
+	resp := opsPostAt(t, p, "opstok", "/ops/deploy",
+		`{"host":"sh","service":"agent-proxy","ref":"7d75620"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("deploy: status = %d, want 200: %s", resp.StatusCode, bodyOf(t, resp))
+	}
+	resp2 := opsPostAt(t, p, "opstok", "/ops/restart",
+		`{"host":"sh","service":"agent-proxy"}`)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("restart: status = %d, want 200: %s", resp2.StatusCode, bodyOf(t, resp2))
+	}
+
+	argvBytes, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := string(argvBytes)
+	deployRID := resp.Header.Get("X-Request-Id")
+	restartRID := resp2.Header.Get("X-Request-Id")
+	if !strings.Contains(argv, "deploy agent-proxy 7d75620 "+deployRID+" personal-agent") {
+		t.Errorf("deploy payload missing or wrong: %q", argv)
+	}
+	if !strings.Contains(argv, "restart agent-proxy "+restartRID+" personal-agent") {
+		t.Errorf("restart payload missing or wrong: %q", argv)
+	}
+
+	// proxy-side audit lines carry the new actions with their params
+	f, err := os.Open(cfg.AuditLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	found := map[string]map[string]interface{}{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var rec map[string]interface{}
+		if json.Unmarshal([]byte(sc.Text()), &rec) == nil {
+			if a, _ := rec["action"].(string); a == "deploy" || a == "restart" {
+				found[a] = rec
+			}
+		}
+	}
+	if len(found) != 2 {
+		t.Fatalf("audit lines = %d, want one deploy + one restart", len(found))
+	}
+	if rec := found["deploy"]; rec["source_app"] != "personal-agent" || rec["exit_code"] != float64(0) {
+		t.Errorf("deploy audit = %v", rec)
+	}
+	if params, ok := found["deploy"]["params"].(map[string]interface{}); !ok || params["ref"] != "7d75620" {
+		t.Errorf("deploy audit params = %v", found["deploy"]["params"])
 	}
 }
 

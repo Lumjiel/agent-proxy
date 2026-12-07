@@ -71,8 +71,8 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		},
 
 		"server_ops": map[string]interface{}{
-			"note":         "ops-scoped tokens only; the server forces a fixed script via SSH command=, so only logs/test are possible",
-			"endpoints":    "POST /ops/logs {host,lines,service} / POST /ops/test {host,service}",
+			"note":         "ops-scoped tokens only; the server forces a fixed script via SSH command=; deploy/restart restart processes and are whitelisted per unit in the script",
+			"endpoints":    "POST /ops/logs {host,lines,service} / POST /ops/test {host,service} / POST /ops/restart {host,service} / POST /ops/deploy {host,service,ref}",
 			"host_aliases": s.cfg.opsHostNames(),
 			"how_to_read":  "every response carries request_id; the proxy and the target both log that id for correlation",
 		},

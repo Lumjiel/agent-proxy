@@ -173,10 +173,10 @@ esac
 |---|---|---|---|
 | `logs` | `lines`(1-500), `service` | `journalctl -u <service> -n <lines>` | 无 |
 | `test` | `service` | `systemctl is-active` + 健康检查 URL | 无 |
-| `deploy` | `service`, `ref` | `git -C /srv/<service> fetch && checkout <ref> && systemctl restart` | 有，第二阶段 |
-| `restart` | `service` | `systemctl restart <service>` | 有，第二阶段 |
+| `deploy` | `service`, `ref` | 拉取 ref → 临时 worktree 构建 → 原子替换二进制 → restart → /health 门禁，失败自动回滚（第二阶段，#39） | 有，白名单 + ref 必须在 main 上 |
+| `restart` | `service` | `systemctl restart <service>`（第二阶段，#39） | 有 |
 
-**试点只开 `logs` 和 `test`**——全只读，跑通审计闭环后再决定写操作。
+**试点只开 `logs` 和 `test`**——全只读，跑通审计闭环后再决定写操作。`deploy`/`restart` 已于 2026-12-07 实现（PR 见 #39）：`deploy` 只对脚本内白名单的服务开放（当前仅 agent-proxy），线上验证待操作者在 nj-1 执行后回帖 #39。
 
 ## 六、代理代码改动清单
 
@@ -241,7 +241,7 @@ esac
 
 ## 十、后续阶段（不阻塞当前试点）
 
-- 第二阶段：开 `deploy` / `restart`（带 ref 校验 + 失败回滚）
+- 第二阶段 `deploy` / `restart`：**已实现**（#39，2026-12-07）——ref 校验（只收 sha/tag 且必须是 origin/main 的祖先）、临时 worktree 构建、原子替换（`.new` → `mv`）、restart 后轮询 /health 比对 version、失败自动回滚并输出前后版本；代理侧只加了路由与 payload 拼装，边界仍在脚本里
 - 进阶：SSH CA 短期证书（每请求签发 15 分钟证书，token 泄露最多 15 分钟窗口）
 - 横向：按 app 拆不同 SSH key + 不同 forced command 脚本
 
@@ -283,6 +283,6 @@ authorized_keys 中均带 command="/usr/local/bin/agent-ops.sh" 前缀。
 
 **尚未实现**（设计中有、待后续）：
 
-- `deploy` / `restart` 写操作动作（需 ref 校验 + 失败回滚）
 - SSH CA 短期证书（进阶项）
 - 按机拆分不同 SSH key（横向隔离）
+- `deploy`/`restart` 的线上验收（#39 验收 1–5 需在 nj-1 实机执行后回帖；本分支只含代码与本地测试）

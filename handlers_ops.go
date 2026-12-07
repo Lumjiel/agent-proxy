@@ -24,6 +24,11 @@ var (
 	opsAliasRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,30}$`)
 	opsHostRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	hashRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// opsRefRe keeps a deploy ref a single git-ref-shaped token: no slashes
+	// (kills origin/xxx and refs/xxx variants), no leading dash (no git
+	// option injection), no metacharacters. The server script still re-checks
+	// the shape and does the real gate (ancestor of origin/main).
+	opsRefRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
 )
 
 func isHashHex(s string) bool { return hashRe.MatchString(s) }
@@ -105,15 +110,17 @@ func (c *config) opsAudit(rid, source, fp, host, action string, params map[strin
 	c.AuditMu.Unlock()
 }
 
-// opsRequest is the shared shape for both ops endpoints. Parameters are
+// opsRequest is the shared shape for all ops endpoints. Parameters are
 // deliberately typed: no free-form command string ever enters the proxy.
 type opsRequest struct {
 	Host    string `json:"host"`
 	Lines   int    `json:"lines"`
 	Service string `json:"service"`
+	Ref     string `json:"ref"` // deploy only: commit sha or tag name
 }
 
-// handleOps is the common implementation. action is one of "logs"/"test".
+// handleOps is the common implementation. action is one of
+// "logs"/"test"/"deploy"/"restart"; the server script is the real boundary.
 func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string) {
 	rid := newRequestID()
 	w.Header().Set("X-Request-Id", rid)
@@ -173,6 +180,18 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 	case "test":
 		params["service"] = service
 		payload = fmt.Sprintf("test %s %s %s", service, rid, opsSource(source))
+	case "deploy":
+		ref := strings.TrimSpace(req.Ref)
+		if !opsRefRe.MatchString(ref) || strings.Contains(ref, "..") {
+			writeErrID(w, rid, http.StatusBadRequest,
+				"ref must be a commit sha on main or a tag name (no branches, no origin/*)")
+			return
+		}
+		params["service"], params["ref"] = service, ref
+		payload = fmt.Sprintf("deploy %s %s %s %s", service, ref, rid, opsSource(source))
+	case "restart":
+		params["service"] = service
+		payload = fmt.Sprintf("restart %s %s %s", service, rid, opsSource(source))
 	default:
 		writeErrID(w, rid, http.StatusBadRequest, "unknown ops action")
 		return
@@ -232,8 +251,12 @@ func opsSource(src string) string {
 	return src
 }
 
-func (s *server) handleOpsLogs(w http.ResponseWriter, r *http.Request) { s.handleOps(w, r, "logs") }
-func (s *server) handleOpsTest(w http.ResponseWriter, r *http.Request) { s.handleOps(w, r, "test") }
+func (s *server) handleOpsLogs(w http.ResponseWriter, r *http.Request)   { s.handleOps(w, r, "logs") }
+func (s *server) handleOpsTest(w http.ResponseWriter, r *http.Request)   { s.handleOps(w, r, "test") }
+func (s *server) handleOpsDeploy(w http.ResponseWriter, r *http.Request) { s.handleOps(w, r, "deploy") }
+func (s *server) handleOpsRestart(w http.ResponseWriter, r *http.Request) {
+	s.handleOps(w, r, "restart")
+}
 
 // opsHostNames lists registered aliases for /about (sorted, stable).
 func (c *config) opsHostNames() []string {
