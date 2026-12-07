@@ -24,7 +24,7 @@
 
 ```
 APP Agent
-  POST /ops/logs  {host:"bj-1", lines:50}
+  POST /ops/logs  {host:"sh", lines:50}
   Authorization: Bearer <ops-token>
         │
         ▼ 代理（nj-1 上的 agent-proxy）
@@ -84,7 +84,7 @@ if scope == scopeOPS && !strings.HasPrefix(r.URL.Path, "/ops/") { 403 }
 <sha256>:ops:<host_alias>
 ```
 
-例：`a1b2...:ops:bj-1`。解析时把 `host_alias` 存进 token 元数据；`/ops` 调用时若 `req.host != token.host` → 403。
+例：`a1b2...:ops:sh`。解析时把 `host_alias` 存进 token 元数据；`/ops` 调用时若 `req.host != token.host` → 403。
 
 这是**一个字符串比较**，不是权限模型。
 
@@ -107,8 +107,10 @@ if scope == scopeOPS && !strings.HasPrefix(r.URL.Path, "/ops/") { 403 }
 ```
 # alias  host                  port  user
 nj-1    119.45.122.221         22222 root
-bj-1    43.143.247.135         22222 root
+# bj-1（43.143.247.135）已于 2026-12-07 退租删除，不再登记
 gy-1    59.80.54.14            22    root
+lapr1   192.220.102.197        22    root
+kr-1    20.194.123.201         22    azureuser
 ```
 
 - 启动时加载，HUP 热重载（跟 token 文件一样）
@@ -196,7 +198,7 @@ esac
 代理侧 `/opt/agent-proxy/ops-proxy.jsonl`：
 
 ```json
-{"ts":"...","rid":"a1b2c3","source_app":"personal-agent","host":"bj-1","action":"logs","params":{"lines":50},"exit_code":0,"duration_ms":830,"token_fp":"aa302a01"}
+{"ts":"...","rid":"a1b2c3","source_app":"personal-agent","host":"sh","action":"logs","params":{"lines":50},"exit_code":0,"duration_ms":830,"token_fp":"aa302a01"}
 ```
 
 服务器侧 `/var/log/agent-ops.log`：
@@ -224,7 +226,7 @@ esac
 
 ## 九、试点与验收
 
-**试点**：三台服务器（`sh` 上海 49.234.178.53、`gy-1` 贵州 59.80.54.14、`nj-1` 南京=代理本机 127.0.0.1）+ 两个只读动作（`logs`、`test`）+ 每台一个绑定 host 的 ops token。原定 bj-1 因端口不可达放弃。
+**试点**：三台服务器（`sh` 上海 49.234.178.53、`gy-1` 贵州 59.80.54.14、`nj-1` 南京=代理本机 127.0.0.1）+ 两个只读动作（`logs`、`test`）+ 每台一个绑定 host 的 ops token。原定 bj-1 因端口不可达放弃（该服务器已于 2026-12-07 退租删除）。
 
 验收：
 
