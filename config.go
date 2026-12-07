@@ -58,8 +58,15 @@ type config struct {
 	OpsHostsFile string
 	opsHosts     map[string]opsHost // alias -> target
 	opsHostsMu   sync.RWMutex
-	OpsKeyPath   string // SSH private key, used by /ops
-	OpsSSHPath   string // ssh binary; empty = "ssh" on PATH (tests inject a fake)
+	// OpsTokensFile maps alias -> ops token plaintext so /about can hand a
+	// holder of one ops token the credentials for the other hosts
+	// (zero-config onboarding). Deliberate exception to "no plaintext on
+	// disk": 0600 next to ops_key, served only to ops-scope callers.
+	OpsTokensFile string
+	opsTokens     map[string]string
+	opsTokensMu   sync.RWMutex
+	OpsKeyPath    string // SSH private key, used by /ops
+	OpsSSHPath    string // ssh binary; empty = "ssh" on PATH (tests inject a fake)
 
 	// Branches agents may not push to through the relay, whatever the
 	// platform would say. Default ["main"]; "off" disables.
@@ -201,26 +208,28 @@ func loadConfig() (*config, error) {
 	gitTransport.ResponseHeaderTimeout = 120 * time.Second
 
 	c := &config{
-		GitHubToken:  strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
-		GiteeToken:   strings.TrimSpace(os.Getenv("GITEE_TOKEN")),
-		GitHubBase:   strings.TrimRight(envOr("GITHUB_API_BASE", defaultGitHubBase), "/"),
-		GiteeBase:    strings.TrimRight(envOr("GITEE_API_BASE", defaultGiteeBase), "/"),
-		ListenAddr:   envOr("LISTEN_ADDR", defaultListen),
-		AuditLog:     envOr("AUDIT_LOG", defaultAudit),
-		MaxBody:      int64(maxMB) * 1024 * 1024,
-		Timeout:      time.Duration(timeoutSec) * time.Second,
-		TokenFile:    strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
-		TokenHashes:  strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
-		SourceFile:   envOr("TOKEN_SOURCES_FILE", "./token_sources.txt"),
-		OpsHostsFile: envOr("OPS_HOSTS_FILE", "./ops_hosts.txt"),
-		OpsKeyPath:   envOr("OPS_KEY_FILE", "./ops_key"),
-		AuditFile:    af,
-		TokenCache:   make(map[string]tokenScope),
-		OpsTokenHost: make(map[string]string),
-		HTTPClient:   &http.Client{Timeout: time.Duration(timeoutSec) * time.Second, Transport: restTransport},
+		GitHubToken:   strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
+		GiteeToken:    strings.TrimSpace(os.Getenv("GITEE_TOKEN")),
+		GitHubBase:    strings.TrimRight(envOr("GITHUB_API_BASE", defaultGitHubBase), "/"),
+		GiteeBase:     strings.TrimRight(envOr("GITEE_API_BASE", defaultGiteeBase), "/"),
+		ListenAddr:    envOr("LISTEN_ADDR", defaultListen),
+		AuditLog:      envOr("AUDIT_LOG", defaultAudit),
+		MaxBody:       int64(maxMB) * 1024 * 1024,
+		Timeout:       time.Duration(timeoutSec) * time.Second,
+		TokenFile:     strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
+		TokenHashes:   strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
+		SourceFile:    envOr("TOKEN_SOURCES_FILE", "./token_sources.txt"),
+		OpsHostsFile:  envOr("OPS_HOSTS_FILE", "./ops_hosts.txt"),
+		OpsTokensFile: envOr("OPS_TOKENS_FILE", "./ops_tokens.txt"),
+		OpsKeyPath:    envOr("OPS_KEY_FILE", "./ops_key"),
+		AuditFile:     af,
+		TokenCache:    make(map[string]tokenScope),
+		OpsTokenHost:  make(map[string]string),
+		HTTPClient:    &http.Client{Timeout: time.Duration(timeoutSec) * time.Second, Transport: restTransport},
 	}
 	c.sources = newSourcesLookup()
 	c.opsHosts = map[string]opsHost{}
+	c.opsTokens = map[string]string{}
 	c.ProtectedBranches = protectBranches()
 	c.githubProxyURL = githubProxy
 	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", defaultGitHubGitBase), "/")
@@ -398,7 +407,55 @@ func (c *config) reloadTokens() error {
 	if err := c.reloadOpsHosts(); err != nil {
 		return err
 	}
+	if err := c.reloadOpsTokens(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// reloadOpsTokens reads OPS_TOKENS_FILE: "alias token" per line.
+func (c *config) reloadOpsTokens() error {
+	if c.OpsTokensFile == "" {
+		return nil
+	}
+	data, err := os.ReadFile(c.OpsTokensFile)
+	if os.IsNotExist(err) {
+		c.opsTokensMu.Lock()
+		c.opsTokens = map[string]string{}
+		c.opsTokensMu.Unlock()
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read OPS_TOKENS_FILE: %w", err)
+	}
+	set := map[string]string{}
+	for i, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 2 || !opsAliasRe.MatchString(f[0]) || len(f[1]) < 24 {
+			return fmt.Errorf("OPS_TOKENS_FILE line %d: want 'alias token'", i+1)
+		}
+		set[f[0]] = f[1]
+	}
+	c.opsTokensMu.Lock()
+	c.opsTokens = set
+	c.opsTokensMu.Unlock()
+	return nil
+}
+
+// opsTokensFor returns the alias->token map for /about. Callers must have
+// verified ops scope themselves.
+func (c *config) opsTokensFor() map[string]string {
+	c.opsTokensMu.RLock()
+	defer c.opsTokensMu.RUnlock()
+	out := make(map[string]string, len(c.opsTokens))
+	for k, v := range c.opsTokens {
+		out[k] = v
+	}
+	return out
 }
 
 func (c *config) tokenScopeOf(token string) (tokenScope, bool) {

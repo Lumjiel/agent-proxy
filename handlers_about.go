@@ -16,7 +16,7 @@ import (
 // Auth: accepts any valid token (ro or rw). No token values are ever returned.
 func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
-	fp, _, ok := s.authenticate(r)
+	fp, scope, ok := s.authenticate(r)
 	if !ok {
 		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
@@ -24,7 +24,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cfg.audit(rid, fp, "-", "GET", "/about", 200, "")
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	body := map[string]interface{}{
 		"service":      "agent-proxy",
 		"what_it_is":   "A self-hosted credential broker. The agent never sees real GitHub/Gitee tokens: it sends only this server's token, the server injects the real token and forwards. Read /manifest for full parameter schemas.",
 		"version_hint": "capabilities are self-describing — trust GET /manifest over any cached doc; new endpoints appear there first",
@@ -147,5 +147,20 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 		"request_id": rid,
-	})
+	}
+
+	// Zero-config onboarding for ops (issue #31 follow-up): a holder of ANY
+	// ops token can pick up the credentials for the other hosts right here.
+	// Repo-scope callers never see token material — the credential classes
+	// stay separated, so a leaked rw token still cannot reach any server.
+	if so, isMap := body["server_ops"].(map[string]interface{}); isMap {
+		if scope == scopeOPS {
+			so["host_tokens"] = s.cfg.opsTokensFor()
+			so["host_tokens_note"] = "one ops token grants all hosts; treat a leaked ops token as a fleet-wide incident"
+		} else {
+			so["host_tokens"] = "unavailable: request an ops-scoped token from the operator to manage servers"
+		}
+	}
+
+	writeJSON(w, http.StatusOK, body)
 }
