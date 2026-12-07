@@ -56,14 +56,14 @@ func TestPushAlertReportsWhatThePlatformDecided(t *testing.T) {
 	up := newFakeGitHost(t, http.StatusOK)
 	reply := bytes.Join([][]byte{
 		sidebandFrame(2, "Resolving deltas:  50%\r"),
-		pushStatusReport(true, "unpack ok", "ok refs/heads/main",
+		pushStatusReport(true, "unpack ok", "ok refs/heads/feature",
 			"ng refs/heads/topic pre-receive hook declined", "ok refs/heads/keep"),
 	}, nil)
 	up.reply = func([]byte) []byte { return reply }
 	sink := newAlertSink(t)
 	p := newTestProxy(t, alertConfig(t, up.srv, sink, nil))
 	body := pushBody(
-		zeroOID+" "+strings.Repeat("a", 40)+" refs/heads/main",
+		zeroOID+" "+strings.Repeat("a", 40)+" refs/heads/feature",
 		strings.Repeat("b", 40)+" "+zeroOID+" refs/heads/topic",
 		strings.Repeat("c", 40)+" "+strings.Repeat("d", 40)+" refs/heads/keep")
 
@@ -89,12 +89,14 @@ func TestPushAlertReportsWhatThePlatformDecided(t *testing.T) {
 func TestPushAlertNeverCallsARefusedPushAccepted(t *testing.T) {
 	up := newFakeGitHost(t, http.StatusOK)
 	up.reply = func([]byte) []byte {
-		return pushStatusReport(false, "unpack ok", "ng refs/heads/main non-fast-forward")
+		return pushStatusReport(false, "unpack ok", "ng refs/heads/topic non-fast-forward")
 	}
 	sink := newAlertSink(t)
 	p := newTestProxy(t, alertConfig(t, up.srv, sink, nil))
 	url := p.URL + "/git/github/acme/demo.git/git-receive-pack"
-	body := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/main")
+	// An unprotected branch: what is under test is the verdict parser, not
+	// the relay's own protected-branch guard.
+	body := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/topic")
 
 	// HTTP was 200; only the report says the platform said no.
 	doReq(t, http.MethodPost, url, pushHeaders(""), body)

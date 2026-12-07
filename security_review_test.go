@@ -228,7 +228,10 @@ func TestAPushRefusedWithAStatusCodeIsReportedAsRefused(t *testing.T) {
 	cfg.AlertURL, cfg.AlertCooldown = sink.srv.URL, time.Minute
 	p := newTestProxy(t, cfg)
 
-	body := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/main")
+	// An unprotected branch: the refusal under test comes from the platform
+	// (HTTP 403), not from the relay's own protected-branch guard, which
+	// would answer before the request is forwarded.
+	body := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/topic")
 	if resp := doReq(t, http.MethodPost, p.URL+"/git/github/acme/demo.git/git-receive-pack", pushHeaders(""), body); resp.StatusCode != http.StatusForbidden {
 		t.Errorf("status = %d, want the platform's 403 passed to the client", resp.StatusCode)
 	}

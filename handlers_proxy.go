@@ -71,7 +71,7 @@ func rewriteGiteeIssuePath(p string, params ParamMap) (string, ParamMap) {
 func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
 	w.Header().Set("X-Request-Id", rid)
-	fp, scope, ok := s.authenticate(r)
+	fp, hash, scope, ok := s.authenticateHash(r)
 	if !ok {
 		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
@@ -104,6 +104,20 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		s.cfg.audit(rid, fp, req.Platform, method, req.Path, 403, "scope-denied")
 		writeScopeErr(w, rid, scope, "token scope is read-only: GET only on /proxy (use an rw token for writes)")
 		return
+	}
+	// Collaboration protocol (issue #30): issue creation is the alignment
+	// step, so it must carry a server-resolved source. Unregistered tokens
+	// are turned away — the operator registers "<sha256> <app> [device]" and
+	// reloads; the agent cannot claim an identity, only present a token.
+	if method == http.MethodPost && isIssueCreatePath(req.Platform, req.Path) {
+		src, registered := s.cfg.sourceForRequest(hash)
+		if !registered {
+			s.cfg.audit(rid, fp, req.Platform, method, req.Path, 403, "source-unregistered")
+			writeErrID(w, rid, http.StatusForbidden,
+				"issue creation requires a source-registered token: the operator must add a line \"<sha256-hex> <app> [device]\" to the token sources file and reload")
+			return
+		}
+		stampIssueSource(req.Body, src)
 	}
 
 	u, err := url.Parse(base + req.Path)

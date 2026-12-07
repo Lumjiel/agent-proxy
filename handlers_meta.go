@@ -90,6 +90,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"body":     "upstream JSON body, omit for GET",
 				},
 				"gitee_rewrite":   "paths /repos/{o}/{r}/issues/{n}[/comments] are auto-rewritten to owner-level /repos/{o}/issues/{n} with params.repo={r} (Gitee API quirk)",
+				"issue_gate":      "POST issue creation needs a source-registered token (see TOKEN_SOURCES_FILE in the operator docs): the server writes \"> source: <app> · device: <device>\" on the body's first line and adds the source:<app> label, overriding anything the client claimed; unregistered tokens get 403",
 				"upstream_errors": "status preserved; body gets request_id + upstream_status injected (JSON) or wrapped (non-JSON)",
 				"use_for":         "everything that is not a file or a git operation: issues, pull requests, releases, actions, search",
 			},

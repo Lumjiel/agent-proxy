@@ -112,13 +112,23 @@ func (s *server) handleGit(w http.ResponseWriter, r *http.Request) {
 	// the push was taken (pushReport reads the real verdict); clearing too
 	// much only costs one extra sha lookup.
 	var hooks gitHooks
+	src := s.cfg.sourceByFP(fp)
 	if tail == "git-receive-pack" {
 		// Read the ref updates while the request streams through; the body
 		// reaches the platform untouched.
 		refs := parsePushCommands(r)
+		// Collaboration protocol (issue #30): a protected branch never sees a
+		// direct push from an agent, whatever the platform would have said.
+		if blocked := firstProtectedRef(refs, s.cfg.ProtectedBranches); blocked != "" {
+			s.cfg.audit(rid, fp, platform, r.Method, logPath, http.StatusForbidden, "protected-ref")
+			s.cfg.notify(protectedRefAlert(r, fp, src, platform, owner, repo, blocked, refs))
+			writeErrID(w, rid, http.StatusForbidden,
+				"push refused: "+blocked+" is protected at the relay; push a feature branch (agent/<app>/<issue>-<slug>) and open a pull request instead")
+			return
+		}
 		hooks.on2xx = func() { s.cfg.SHA.invalidateRepo(platform, owner, repo) }
 		hooks.onPushReport = func(rep *pushReport, code int, complete bool) {
-			if a, worthTelling := pushAlert(r, fp, platform, owner, repo, code, refs, rep, complete); worthTelling {
+			if a, worthTelling := pushAlert(r, fp, src, platform, owner, repo, code, refs, rep, complete); worthTelling {
 				s.cfg.notify(a)
 			}
 		}

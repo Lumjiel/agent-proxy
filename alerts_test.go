@@ -124,7 +124,7 @@ func TestPushAlertNamesTheRefsAndLeavesTheRequestByteForByte(t *testing.T) {
 	sink := newAlertSink(t)
 	p := newTestProxy(t, alertConfig(t, up.srv, sink, nil))
 	body := pushBody(
-		zeroOID+" "+strings.Repeat("a", 40)+" refs/heads/main",
+		zeroOID+" "+strings.Repeat("a", 40)+" refs/heads/feature",
 		strings.Repeat("b", 40)+" "+zeroOID+" refs/heads/topic",
 		zeroOID+" "+strings.Repeat("c", 40)+" refs/heads/feat/new")
 	postPush(t, p, body)
@@ -136,7 +136,7 @@ func TestPushAlertNamesTheRefsAndLeavesTheRequestByteForByte(t *testing.T) {
 	if a["event"] != "push" || a["repo"] != "acme/demo" {
 		t.Errorf("alert = %v on %v, want push on acme/demo", a["event"], a["repo"])
 	}
-	if got, want := refsOf(t, a), "refs/heads/main create, refs/heads/topic delete, refs/heads/feat/new create"; got != want {
+	if got, want := refsOf(t, a), "refs/heads/feature create, refs/heads/topic delete, refs/heads/feat/new create"; got != want {
 		t.Errorf("refs = %q, want %q", got, want)
 	}
 	if a["token_fp"] != fingerprint("tok-rw") {
@@ -157,7 +157,7 @@ func TestPushParsingFailsOpen(t *testing.T) {
 	}{
 		// The fake platform still answers with a verdict for the ref it can
 		// read in the raw bytes, so this one produces an alert.
-		{"compressed request", "gzip", pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/main")},
+		{"compressed request", "gzip", pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/feature")},
 		{"not pkt-line data", "", []byte("this is not a pkt-line stream")},
 		{"length longer than the body", "", []byte("00a4too short")},
 		{"shallow preamble", "", append(append(pktLine("shallow "+strings.Repeat("9", 40)+"\n"), "0000"...), pushBody("x y z")...)},
@@ -204,7 +204,7 @@ func TestAnEmptyPushIsNotNews(t *testing.T) {
 	if n := sink.count(); n != 0 {
 		t.Fatalf("an empty push produced %d alert(s)", n)
 	}
-	doReq(t, http.MethodPost, url, pushHeaders(""), pushBody(strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)+" refs/heads/main"))
+	doReq(t, http.MethodPost, url, pushHeaders(""), pushBody(strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)+" refs/heads/feature"))
 	if a := sink.await(t, 1)[0]; a["verdict"] != "accepted" {
 		t.Errorf("the real push right after an empty one was not reported as accepted: %v", a["verdict"])
 	}
@@ -214,7 +214,7 @@ func TestRepeatedPushesCollapseButADeleteIsNeverHidden(t *testing.T) {
 	up := newFakeGitHost(t, http.StatusOK)
 	sink := newAlertSink(t)
 	p := newTestProxy(t, alertConfig(t, up.srv, sink, nil))
-	update := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/main")
+	update := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/feature")
 	postPush(t, p, update)
 	postPush(t, p, update)
 	sink.await(t, 1)
@@ -223,7 +223,7 @@ func TestRepeatedPushesCollapseButADeleteIsNeverHidden(t *testing.T) {
 		t.Errorf("two identical updates produced %d alerts, want 1", n)
 	}
 
-	postPush(t, p, pushBody(strings.Repeat("b", 40)+" "+zeroOID+" refs/heads/main"))
+	postPush(t, p, pushBody(strings.Repeat("b", 40)+" "+zeroOID+" refs/heads/feature"))
 	second := sink.await(t, 2)[1]
 	if text, _ := second["text"].(string); !strings.Contains(text, "delete") {
 		t.Errorf("a delete right after an update must still be reported, got: %q", text)
@@ -234,7 +234,7 @@ func TestCooldownOffMeansEveryPushIsReported(t *testing.T) {
 	up := newFakeGitHost(t, http.StatusOK)
 	sink := newAlertSink(t)
 	p := newTestProxy(t, alertConfig(t, up.srv, sink, func(cfg *config) { cfg.AlertCooldown = 0 }))
-	update := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/main")
+	update := pushBody(strings.Repeat("a", 40) + " " + strings.Repeat("b", 40) + " refs/heads/feature")
 	postPush(t, p, update)
 	postPush(t, p, update)
 	sink.await(t, 2)
@@ -288,7 +288,7 @@ func TestAlertFormatsMatchTheCommonBots(t *testing.T) {
 		up := newFakeGitHost(t, http.StatusOK)
 		sink := newAlertSink(t)
 		p := newTestProxy(t, alertConfig(t, up.srv, sink, func(cfg *config) { cfg.AlertFormat = tc.format }))
-		postPush(t, p, pushBody(strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)+" refs/heads/main"))
+		postPush(t, p, pushBody(strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)+" refs/heads/feature"))
 		if a := sink.await(t, 1)[0]; !tc.check(a) {
 			t.Errorf("format %q: unexpected payload %v", tc.format, a)
 		}
@@ -302,7 +302,7 @@ func TestNothingIsSentWithoutAWebhook(t *testing.T) {
 		cfg.AlertURL, cfg.AlertAuthFailures = "", 1
 	})
 	p := newTestProxy(t, cfg)
-	postPush(t, p, pushBody(strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)+" refs/heads/main"))
+	postPush(t, p, pushBody(strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)+" refs/heads/feature"))
 	bad := map[string]string{"Authorization": "Bearer wrong-token"}
 	for i := 0; i < 3; i++ {
 		doReq(t, http.MethodGet, p.URL+"/git/github/acme/demo.git/info/refs?service=git-upload-pack", bad, nil)

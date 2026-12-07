@@ -44,7 +44,30 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"clone": "git clone https://<token>@<server>/git/{github|gitee}/{owner}/{repo}.git   (the token is the password; never put it in the query string)",
 			"how":   "plain git afterwards: pull, branch, add, commit, push. Several files in one commit arrive atomically; a rejected push just means pull first.",
 			"tip":   "add --depth 1 for a quick look; an rw token is needed to push, an ro token can only clone/fetch/pull",
-			"push":  "force-push and branch deletion are not filtered here — the platform's branch protection is the only limit",
+			"push":  "protected branches (main by default) refuse direct pushes at this relay; push a feature branch and open a pull request. Force-push and branch deletion stay unfiltered on unprotected branches.",
+		},
+
+		// Collaboration protocol (issue #30): how multi-agent work is
+		// coordinated so every change is attributable to the app that made it.
+		"protocol": map[string]interface{}{
+			"summary": "Five steps: align in an issue -> work on agent/<app>/<issue>-<slug> -> pull request -> human merges -> everything traces back to your app. The server enforces the traceable parts.",
+			"your_source": map[string]string{
+				"meaning":        "the app identity this server resolved from YOUR token (you cannot claim one; the server knows which app you are)",
+				"issue_line":     "issue bodies you create get \"> source: <app> · device: <device>\" written on their first line by the server, over whatever you wrote there",
+				"issue_label":    "the server adds a source:<app> label to issues you create",
+				"commit_trailer": "soft convention: end commit messages with \"Source-App: <app>\" — the server does not rewrite commits, so write it yourself",
+			},
+			"branch_naming":      "agent/<app>/<issue>-<slug>, e.g. agent/claude-code-ios/28-push-verdict",
+			"protected_branches": s.cfg.ProtectedBranches,
+			"protected_note":     "direct pushes to these refs are refused at the relay with a readable error; work on a feature branch and open a PR via /proxy",
+			"five_steps": []string{
+				"1. align: open an issue describing goal, scope and acceptance; wait for the operator's approval before writing code",
+				"2. execute: branch agent/<app>/<issue>-<slug>; all changes land there, never on a protected branch",
+				"3. PR: state source app/device, the issue it closes, files touched, how you verified locally, what you did not do",
+				"4. merge: the operator merges after CI; your direct pushes to protected branches are refused",
+				"5. trace: issues carry source:<app> labels; audit logs and push alerts record your app beside every action",
+			},
+			"registered_apps": s.cfg.registeredApps(),
 		},
 
 		"iron_rules": []string{
