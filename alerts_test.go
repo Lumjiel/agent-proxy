@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -150,49 +152,65 @@ func TestPushAlertNamesTheRefsAndLeavesTheRequestByteForByte(t *testing.T) {
 	}
 }
 
-func TestPushParsingFailsOpen(t *testing.T) {
+// The branch guard is a security boundary: a push whose ref updates
+// cannot be read cleanly must be REFUSED, not forwarded with zero refs
+// (which used to mean "no protected ref was requested" and let a shallow
+// force-push reach main). A well-formed push, including a gzip-compressed
+// one, still goes through with its body byte-for-byte intact.
+func TestPushParsingFailsClosed(t *testing.T) {
+	good := pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/feature")
+	compressed := compressGzip(t, good)
 	cases := []struct {
 		name, encoding string
 		body           []byte
+		allowed        bool
 	}{
-		// Real git sends receive-pack bodies gzip-compressed; the parser
-		// inflates and reads them now, so this one reports the true action.
-		{"compressed request", "gzip", pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/feature")},
-		{"not pkt-line data", "", []byte("this is not a pkt-line stream")},
-		{"length longer than the body", "", []byte("00a4too short")},
-		{"shallow preamble", "", append(append(pktLine("shallow "+strings.Repeat("9", 40)+"\n"), "0000"...), pushBody("x y z")...)},
+		{"compressed request", "gzip", compressed, true},
+		{"plain request", "", good, true},
+		{"not pkt-line data", "", []byte("this is not a pkt-line stream"), false},
+		{"length longer than the body", "", []byte("00a4too short"), false},
+		{"empty command list", "", pushBody(), false},
+		{"shallow preamble", "", append(pktLine("shallow "+strings.Repeat("9", 40)+"\n"), append(pktLine(zeroOID+" "+strings.Repeat("a", 40)+" refs/heads/feature\n"), "0000"...)...), true},
 	}
 	for _, tc := range cases {
-		up := newFakeGitHost(t, http.StatusOK)
-		sink := newAlertSink(t)
-		p := newTestProxy(t, alertConfig(t, up.srv, sink, nil))
-		doReq(t, http.MethodPost, p.URL+"/git/github/acme/demo.git/git-receive-pack", pushHeaders(tc.encoding), tc.body)
-
-		if !bytes.Equal(up.last().body, tc.body) {
-			t.Errorf("%s: the request was altered (%d of %d bytes reached the platform)", tc.name, len(up.last().body), len(tc.body))
-		}
-		if tc.encoding == "" {
-			// Nothing was parsed from the request and nothing was reported:
-			// there is no news to deliver.
-			settle()
-			if n := sink.count(); n != 0 {
-				t.Errorf("%s: %d alert(s) for a push with neither parsed commands nor a verdict", tc.name, n)
+		t.Run(tc.name, func(t *testing.T) {
+			up := newFakeGitHost(t, http.StatusOK)
+			sink := newAlertSink(t)
+			p := newTestProxy(t, alertConfig(t, up.srv, sink, nil))
+			hdr := pushHeaders(tc.encoding)
+			resp := doReq(t, http.MethodPost, p.URL+"/git/github/acme/demo.git/git-receive-pack", hdr, tc.body)
+			want := http.StatusOK
+			if !tc.allowed {
+				want = http.StatusForbidden
 			}
-			continue
-		}
-		raw, _ := sink.await(t, 1)[0]["refs"].([]interface{})
-		if len(raw) == 0 {
-			t.Errorf("%s: the platform's verdict should still be reported", tc.name)
-		}
-		for _, x := range raw {
-			m := x.(map[string]interface{})
-			// A compressed request parses now, so its create action is known;
-			// truly unparsable bodies must not claim one.
-			known := tc.encoding == "gzip"
-			if action := m["action"]; (action == "unknown") == known {
-				t.Errorf("%s: action = %v, want known=%v", tc.name, action, known)
+			if resp.StatusCode != want {
+				t.Fatalf("status = %d, want %d: %s", resp.StatusCode, want, bodyOf(t, resp))
 			}
-		}
+			if tc.allowed {
+				// A gzip push arrives inflated at the platform (we drop the
+				// Content-Encoding header); every other body is byte-exact.
+				wantBody := tc.body
+				if tc.encoding == "gzip" {
+					zr, err := gzip.NewReader(bytes.NewReader(tc.body))
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantBody, err = io.ReadAll(zr)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !bytes.Equal(up.last().body, wantBody) {
+					t.Errorf("the request was altered (%d of %d bytes reached the platform)", len(up.last().body), len(wantBody))
+				}
+				raw, _ := sink.await(t, 1)[0]["refs"].([]interface{})
+				if len(raw) == 0 {
+					t.Error("the platform's verdict should still be reported")
+				}
+			} else if got := up.count(); got != 0 {
+				t.Errorf("an unverifiable push reached the platform (%d calls)", got)
+			}
+		})
 	}
 }
 

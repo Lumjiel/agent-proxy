@@ -339,7 +339,8 @@ func TestGitRelayReadOnlyTokenFetchesButCannotPush(t *testing.T) {
 	if resp := doReq(t, http.MethodGet, base+"info/refs?service=git-receive-pack", rwHeader, nil); resp.StatusCode != http.StatusOK {
 		t.Errorf("rw push discovery: status = %d, want 200", resp.StatusCode)
 	}
-	if resp := doReq(t, http.MethodPost, base+"git-receive-pack", rwHeader, []byte("0000")); resp.StatusCode != http.StatusOK {
+	rwPush := pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/topic")
+	if resp := doReq(t, http.MethodPost, base+"git-receive-pack", rwHeader, rwPush); resp.StatusCode != http.StatusOK {
 		t.Errorf("rw push: status = %d, want 200", resp.StatusCode)
 	}
 }

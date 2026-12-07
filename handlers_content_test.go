@@ -196,12 +196,13 @@ func TestPushThroughTheRelayDropsCachedShasOfThatRepo(t *testing.T) {
 
 	// A refused push changes nothing on the platform, so it changes no cache.
 	ro := map[string]string{"Authorization": "Basic " + basicAuth("git", "tok-ro")}
-	doReq(t, http.MethodPost, url, ro, []byte("0000"))
+	push := pushBody(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/topic")
+	doReq(t, http.MethodPost, url, ro, push)
 	if _, ok := cfg.SHA.get(pushed); !ok {
 		t.Fatalf("a refused push must not touch the cache")
 	}
 
-	doReq(t, http.MethodPost, url, rwHeader, []byte("0000"))
+	doReq(t, http.MethodPost, url, rwHeader, pushBody(zeroOID+" "+strings.Repeat("b", 40)+" refs/heads/topic"))
 	if _, ok := cfg.SHA.get(pushed); ok {
 		t.Errorf("a successful push should drop the cached shas of that repo")
 	}

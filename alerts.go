@@ -365,31 +365,21 @@ type readCloser struct {
 }
 
 // parsePushCommands reads the ref-update commands at the head of a
-// git-receive-pack request:
-//
-//	<pkt-line: old-oid SP new-oid SP refname [NUL capabilities] LF>...
-//	0000                        (flush-pkt)
-//	<packfile>
-//
-// The commands are plain text, so they can be read while the bytes are still
-// on their way to the platform: everything consumed here is replayed ahead
-// of the rest, so the platform receives the request byte for byte. Real git
-// compresses receive-pack bodies with gzip, so a compressed body is inflated
-// here and the inflated stream is spliced back in place of the compressed
-// one — the platform still gets exactly the bytes the client sent. Anything
-// unexpected — another encoding, a malformed length, a shallow-clone
-// preamble — just ends the parsing with fewer or no refs; the request itself
-// is never touched.
-func parsePushCommands(r *http.Request) []alertRef {
+// git-receive-pack request. It returns the refs plus whether the command
+// list was read cleanly through its flush-pkt. callers enforcing branch
+// protection MUST treat complete=false (or zero refs) as unverifiable and
+// refuse the push: "we could not see the ref" is not the same as "no
+// protected ref was requested".
+func parsePushCommands(r *http.Request) (refs []alertRef, complete bool) {
 	orig := r.Body
 	br := bufio.NewReaderSize(orig, 4096)
 	raw := &pktParser{r: br}
 	ce := strings.TrimSpace(r.Header.Get("Content-Encoding"))
 	switch {
 	case ce == "":
-		refs := raw.commands()
+		refs, complete = raw.commands()
 		r.Body = readCloser{io.MultiReader(bytes.NewReader(raw.consumed), br), orig}
-		return refs
+		return refs, complete
 	case strings.EqualFold(ce, "gzip"):
 		// Peek before committing: a failed gzip.NewReader would have eaten
 		// header bytes without anyone recording them, breaking the stream.
@@ -398,7 +388,7 @@ func parsePushCommands(r *http.Request) []alertRef {
 			gz, err := gzip.NewReader(br)
 			if err == nil {
 				p := &pktParser{r: gz}
-				refs := p.commands()
+				refs, complete = p.commands()
 				// The inflated prefix we parsed, then the inflated rest; the
 				// raw tail after the gzip stream (normally nothing) comes last.
 				// The client's Content-Length described the *compressed* bytes,
@@ -406,18 +396,18 @@ func parsePushCommands(r *http.Request) []alertRef {
 				// without the Content-Encoding header (inflatedBody marks both).
 				r.ContentLength = -1
 				r.Body = inflatedBody{io.MultiReader(bytes.NewReader(p.consumed), gz, br), orig}
-				return refs
+				return refs, complete
 			}
 		}
-		// Claims gzip but the stream is not one: parse it as plaintext —
-		// pkt-line commands or nothing — and forward byte for byte.
-		refs := raw.commands()
+		// Claims gzip but the stream is not one: try plaintext parsing so
+		// the refs can still be checked, and forward byte for byte.
+		refs, complete = raw.commands()
 		r.Body = readCloser{io.MultiReader(bytes.NewReader(raw.consumed), br), orig}
-		return refs
+		return refs, complete
 	default:
 		// Unknown encoding: parsing safely is impossible, so do not pretend.
 		r.Body = readCloser{br, orig}
-		return nil
+		return nil, false
 	}
 }
 
@@ -447,42 +437,51 @@ func (p *pktParser) take(n int) ([]byte, bool) {
 	return b, true
 }
 
-// commands parses the ref-update list: up to 1000 commands or 64 KiB,
-// stopping at the flush-pkt or at anything that is not a pkt-line stream.
-func (p *pktParser) commands() []alertRef {
-	var refs []alertRef
+// commands parses the ref-update list: up to 1000 commands or 64 KiB.
+// A "shallow <oid>" pkt-line (from a --depth 1 clone, the documented way
+// for an agent to look at a repo) is skipped, not treated as the end of
+// the list — that mistake once let a shallow force-push reach main.
+// complete is true only when the list ended at a flush-pkt with every
+// line understood; callers enforcing protection must refuse otherwise.
+func (p *pktParser) commands() (refs []alertRef, complete bool) {
 	for len(refs) < 1000 && len(p.consumed) < 64*1024 {
 		hdr, ok := p.take(4)
 		if !ok {
-			break
+			return refs, false // truncated
 		}
 		n, err := strconv.ParseUint(string(hdr), 16, 16)
-		if err != nil || n < 4 || n > 65520 {
-			break // not a pkt-line stream we understand
+		if err != nil || n > 65520 {
+			return refs, false // not a pkt-line stream we understand
 		}
 		if n == 0 {
-			break // flush-pkt: end of the command list
+			return refs, true // flush-pkt: the list ended cleanly
+		}
+		if n < 4 {
+			return refs, false // malformed length
 		}
 		line, ok := p.take(int(n) - 4)
 		if !ok {
-			break
+			return refs, false // truncated
 		}
 		if i := bytes.IndexByte(line, 0); i >= 0 {
 			line = line[:i] // the first command carries the capabilities
 		}
-		f := strings.Fields(string(line))
-		if len(f) != 3 {
-			break
+		fields := strings.Fields(string(line))
+		if len(fields) > 0 && fields[0] == "shallow" && isOID(fields[len(fields)-1]) {
+			continue // preamble from a shallow clone: skip, keep reading
+		}
+		if len(fields) != 3 {
+			return refs, false // unknown pkt-line: cannot claim a clean list
 		}
 		action := "update"
-		if isZeroOID(f[1]) {
+		if isZeroOID(fields[1]) {
 			action = "delete"
-		} else if isZeroOID(f[0]) {
+		} else if isZeroOID(fields[0]) {
 			action = "create"
 		}
-		refs = append(refs, alertRef{Ref: f[2], Action: action})
+		refs = append(refs, alertRef{Ref: fields[2], Action: action})
 	}
-	return refs
+	return refs, false // hit a cap without a flush-pkt: not clean
 }
 
 // isZeroOID reports whether s is the all-zero object id git uses for
@@ -492,4 +491,19 @@ func isZeroOID(s string) bool {
 		return false
 	}
 	return strings.Trim(s, "0") == ""
+}
+
+// isOID reports whether s is a hex object id (SHA-1 or SHA-256). Used to
+// recognise a "shallow <oid>" preamble line without skipping arbitrary
+// two-field lines that we do not understand.
+func isOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
 }

@@ -77,10 +77,11 @@ func TestPushToAProtectedBranchIsRefusedAtTheRelay(t *testing.T) {
 		t.Errorf("alert = %v; want event push_refused naming the source app", a)
 	}
 
-	// Unprotected branches still go through untouched.
+	// Unprotected branches still go through untouched. A fresh body is
+	// needed: the first push consumed its request body in parsePushCommands.
 	ok := pushBody(zeroOID + " " + strings.Repeat("b", 40) + " refs/heads/agent/claude-code-ios/30-collab")
 	if resp := doReq(t, http.MethodPost, url, pushHeaders(""), ok); resp.StatusCode != http.StatusOK {
-		t.Errorf("a feature-branch push got %d, want 200", resp.StatusCode)
+		t.Errorf("a feature-branch push got %d, want 200: %s", resp.StatusCode, bodyOf(t, resp))
 	}
 }
 
@@ -435,5 +436,140 @@ func TestGitRelayProtectedBranchEndToEnd(t *testing.T) {
 	g.must(work, "push", "-q", "origin", "HEAD:refs/heads/agent/verify/guard")
 	if got := g.must(bare, "rev-parse", "refs/heads/agent/verify/guard"); got[:10] != g.must(work, "rev-parse", "HEAD")[:10] {
 		t.Fatalf("the feature-branch push did not arrive intact")
+	}
+}
+
+// A shallow clone is the documented way for an agent to take a quick look
+// (--depth 1). Git puts a "shallow <oid>" pkt-line in front of the ref
+// updates of a push from such a clone. parsePushCommands used to stop at
+// that line, see zero refs, and let the push through — the exact way a
+// real force-push to main got past the guard on 2026-12-07. The guard is
+// a security boundary: anything it cannot parse must be REFUSED, not
+// waved through.
+func TestShallowPushCannotBypassTheGuard(t *testing.T) {
+	up := newFakeGitHost(t, http.StatusOK)
+	sink := newAlertSink(t)
+	cfg := testConfig(t, map[string]string{"tok-rw": "rw"})
+	writeSources(t, cfg, hashToken("tok-rw")+" claude-code-ios iPhone")
+	p := proxyWithSource(t, sink, cfg, up)
+	url := p.URL + "/git/github/acme/demo.git/git-receive-pack"
+
+	// A force-create of main behind a shallow preamble, plus the same body
+	// gzip-compressed (real git compresses receive-pack bodies).
+	command := pktLine(zeroOID + " " + strings.Repeat("a", 40) + " refs/heads/main\x00report-status side-band-64k\n")
+	shallow := pktLine("shallow " + strings.Repeat("b", 40) + "\n")
+	plain := append(append(shallow, command...), []byte("0000")...)
+	flushAt := len(plain) - 4 // locate the flush-pkt written as literal text above
+
+	for _, tc := range []struct {
+		name, encoding string
+		body           []byte
+	}{
+		{"plain shallow preamble", "", plain[:flushAt]},
+		{"gzip shallow preamble", "gzip", compressGzip(t, plain[:flushAt])},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := pushHeaders("")
+			if tc.encoding != "" {
+				hdr["Content-Encoding"] = tc.encoding
+			}
+			resp := doReq(t, http.MethodPost, url, hdr, tc.body)
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 — a shallow push to main must never slip through", resp.StatusCode)
+			}
+			text := bodyOf(t, resp)
+			if !strings.Contains(text, "cannot verify") && !strings.Contains(text, "protected") {
+				t.Errorf("the refusal must say why, got: %s", text)
+			}
+			if got := up.count(); got != 0 {
+				t.Errorf("the platform saw %d requests; the relay must refuse before forwarding", got)
+			}
+		})
+	}
+}
+
+// A push with no ref updates at all is not a real push: refuse it too,
+// instead of treating "we saw nothing" as "nothing to protect".
+func TestAnUnparseablePushIsRefusedNotForwarded(t *testing.T) {
+	up := newFakeGitHost(t, http.StatusOK)
+	cfg := testConfig(t, map[string]string{"tok-rw": "rw"})
+	p := proxyWithSource(t, nil, cfg, up)
+	url := p.URL + "/git/github/acme/demo.git/git-receive-pack"
+
+	for name, body := range map[string][]byte{
+		"not pkt-line":  []byte("this is not a pkt-line stream"),
+		"cut short":     []byte("00a4too short"),
+		"empty command": []byte("0000"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := doReq(t, http.MethodPost, url, pushHeaders(""), body)
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("status = %d, want 403 for an unverifiable push", resp.StatusCode)
+			}
+		})
+	}
+	if got := up.count(); got != 0 {
+		t.Errorf("the platform saw %d unverifiable push(es)", got)
+	}
+}
+
+func compressGzip(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// The original bypass, end to end with a real git client: a --depth 1
+// clone (the documented quick-look path) must not be able to force a
+// protected branch. This is the exact shape that reached main on 2026-12-07.
+func TestRealGitShallowCloneCannotForceMain(t *testing.T) {
+	gitHTTPBackend(t)
+	scratch := t.TempDir()
+	g := newGitRunner(t)
+	backend := gitHTTPBackend(t)
+	repos := filepath.Join(scratch, "platform")
+	bare := filepath.Join(repos, "acme", "demo.git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origin := startGitOrigin(t, backend, repos, "Basic "+basicAuth("x-access-token", "gh-real-token"))
+	g.must(scratch, "init", "-q", "--bare", "-b", "main", bare)
+	g.must(scratch, "config", "-f", filepath.Join(bare, "config"), "http.receivepack", "true")
+	seed := filepath.Join(scratch, "seed")
+	g.must(scratch, "init", "-q", "-b", "main", seed)
+	writeFile(t, filepath.Join(seed, "README.md"), "# demo")
+	g.must(seed, "add", "README.md")
+	g.must(seed, "commit", "-q", "-m", "init")
+	g.must(seed, "push", "-q", bare, "main")
+	seedSHA := g.must(bare, "rev-parse", "refs/heads/main")
+
+	cfg := testConfig(t, map[string]string{"tok-rw": "rw"})
+	cfg.GitHubToken = "gh-real-token"
+	cfg.GitHubGitBase = origin.URL
+	cfg.ProtectedBranches = []string{"main"}
+	p := newTestProxy(t, cfg)
+	host := strings.TrimPrefix(p.URL, "http://")
+	remote := "http://tok-rw@" + host + "/git/github/acme/demo.git"
+
+	shallow := filepath.Join(scratch, "shallow")
+	g.must(scratch, "clone", "-q", "--depth", "1", remote, shallow)
+	if got := g.must(shallow, "rev-parse", "--is-shallow-repository"); got != "true" {
+		t.Fatal("the clone is not shallow — this test proves nothing")
+	}
+	writeFile(t, filepath.Join(shallow, "evil.txt"), "attempted bypass")
+	g.must(shallow, "add", "-A")
+	g.must(shallow, "commit", "-q", "-m", "bypass attempt")
+	if _, err := g.run(shallow, "push", "--force", "origin", "HEAD:main"); err == nil {
+		t.Fatal("a shallow force-push reached main; the bypass is still open")
+	}
+	if got := g.must(bare, "rev-parse", "refs/heads/main"); got != seedSHA {
+		t.Fatalf("main moved to %s — the guarded branch was overwritten", got[:10])
 	}
 }

@@ -116,7 +116,7 @@ func (s *server) handleGit(w http.ResponseWriter, r *http.Request) {
 	if tail == "git-receive-pack" {
 		// Read the ref updates while the request streams through; the body
 		// reaches the platform untouched.
-		refs := parsePushCommands(r)
+		refs, complete := parsePushCommands(r)
 		// Collaboration protocol (issue #30): a protected branch never sees a
 		// direct push from an agent, whatever the platform would have said.
 		if blocked := firstProtectedRef(refs, s.cfg.ProtectedBranches); blocked != "" {
@@ -124,6 +124,19 @@ func (s *server) handleGit(w http.ResponseWriter, r *http.Request) {
 			s.cfg.notify(protectedRefAlert(r, fp, src, platform, owner, repo, blocked, refs))
 			writeErrID(w, rid, http.StatusForbidden,
 				"push refused: "+blocked+" is protected at the relay; push a feature branch (agent/<app>/<issue>-<slug>) and open a pull request instead")
+			return
+		}
+		// Fail closed only when there is something to protect: the guard is
+		// a security boundary. If the command list could not be read cleanly,
+		// or named no ref at all, refusing is the only safe answer — a
+		// shallow-clone push used to slip through right here because a
+		// "shallow <oid>" line ended parsing with zero refs. With protection
+		// explicitly off there is no boundary to enforce, so parsing is
+		// advisory only (alerts), never a reason to reject a push.
+		if len(s.cfg.ProtectedBranches) > 0 && (!complete || len(refs) == 0) {
+			s.cfg.audit(rid, fp, platform, r.Method, logPath, http.StatusForbidden, "push-unverifiable")
+			writeErrID(w, rid, http.StatusForbidden,
+				"push refused: cannot verify which branch this push targets; refusing to protect "+strings.Join(s.cfg.ProtectedBranches, ", ")+" — use a normal (non-shallow) clone or retry")
 			return
 		}
 		hooks.on2xx = func() { s.cfg.SHA.invalidateRepo(platform, owner, repo) }
