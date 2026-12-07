@@ -121,6 +121,12 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	if req.Message == "" {
 		req.Message = "commit via agent-proxy"
 	}
+	issue, ok := normalizeIssueRef(req.Issue)
+	if !ok {
+		writeErrID(w, rid, http.StatusBadRequest, `issue must be a number or "#<number>" (e.g. 37 or #37)`)
+		return
+	}
+	req.Issue = issue
 	if scope != scopeRW {
 		s.cfg.audit(rid, fp, req.Platform, "POST", req.Path, 403, "scope-denied")
 		writeScopeErr(w, rid, scope, "token scope is read-only: /commit needs an rw token")
@@ -170,6 +176,12 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	if req.Message == "" {
 		req.Message = "append via agent-proxy"
 	}
+	issue, ok := normalizeIssueRef(req.Issue)
+	if !ok {
+		writeErrID(w, rid, http.StatusBadRequest, `issue must be a number or "#<number>" (e.g. 37 or #37)`)
+		return
+	}
+	req.Issue = issue
 
 	_, token, err := s.endpoint(req.Platform)
 	if err != nil {
@@ -208,7 +220,7 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	req2 := commitRequest{
 		Platform: req.Platform, Owner: req.Owner, Repo: req.Repo,
 		Path: req.Path, Content: newContent, Message: req.Message, Branch: req.Branch,
-		ExpectedSha: sha,
+		ExpectedSha: sha, Issue: req.Issue,
 	}
 	code, body := s.doCommit(r.Context(), rid, fp, req2)
 	s.cfg.audit(rid, fp, req.Platform, "APPEND", req.Path, code, "")
