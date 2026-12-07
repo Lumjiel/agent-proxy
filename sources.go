@@ -286,6 +286,100 @@ func stampIssueSource(body interface{}, src sourceIdentity) {
 	}
 }
 
+// ---- commit trailers (issue #37) ----
+//
+// The protocol used to leave the trailer to the agent: AGENTS.md asked for
+// "Source-App: <app>" at the end of the message, but nothing verified it, so
+// `git log --format='%(trailers)'` regularly came back empty. The proxy now
+// knows the identity from the token, so it writes the trailer itself and
+// strips whatever the caller claimed first — the same rule issue bodies use.
+
+// trailerLineRe matches an attribution line a client may have written.
+var trailerLineRe = regexp.MustCompile(`^(Source-App|Source-Device|Issue):`)
+
+// issueRefRe accepts "28" and "#28"; anything else is a caller error.
+var issueRefRe = regexp.MustCompile(`^#?([0-9]+)$`)
+
+// normalizeIssueRef turns the optional "issue" request field into the trailer
+// form "#<n>". ok is false for a value that is neither a number nor "#<n>",
+// so the handler can answer 400 instead of silently dropping the link.
+func normalizeIssueRef(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", true
+	}
+	m := issueRefRe.FindStringSubmatch(v)
+	if m == nil || m[1] == "0" {
+		return "", false
+	}
+	return "#" + m[1], true
+}
+
+// stripCommitTrailers drops attribution lines at the end of a message,
+// together with the blank line that separated them from the body. Only the
+// trailing block is touched: a message that mentions "Issue: #5" mid-body
+// keeps it.
+func stripCommitTrailers(msg string) string {
+	lines := strings.Split(strings.ReplaceAll(msg, "\r\n", "\n"), "\n")
+	for len(lines) > 0 {
+		last := strings.TrimSpace(lines[len(lines)-1])
+		if last == "" || trailerLineRe.MatchString(last) {
+			lines = lines[:len(lines)-1]
+			continue
+		}
+		break
+	}
+	return strings.TrimRight(strings.Join(lines, "\n"), " \t\n")
+}
+
+// stampCommitMessage returns msg with the server-resolved trailer appended
+// after exactly one blank line. Caller claims are removed first, so a forged
+// "Source-App: evil-app" can never survive next to the real one.
+func stampCommitMessage(msg string, src sourceIdentity, issue string) string {
+	var b strings.Builder
+	b.WriteString(stripCommitTrailers(msg))
+	b.WriteString("\n\nSource-App: ")
+	b.WriteString(src.App)
+	b.WriteString("\n")
+	if src.Device != "" {
+		b.WriteString("Source-Device: ")
+		b.WriteString(src.Device)
+		b.WriteString("\n")
+	}
+	if issue != "" {
+		b.WriteString("Issue: ")
+		b.WriteString(issue)
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// githubPRCreateRe matches GitHub's pull-request creation path. Gitee's PR
+// shape was not exercised, so PR stamping stays GitHub-only (issue #37 §2).
+var githubPRCreateRe = regexp.MustCompile(`^/repos/[^/]+/[^/]+/pulls$`)
+
+func isPRCreatePath(platform, path string) bool {
+	return platform == "github" && githubPRCreateRe.MatchString(path)
+}
+
+// stampPRSource writes the attribution line into a PR body. Labels are not
+// part of GitHub's create-PR payload (a "labels" field there is ignored), so
+// only the body is stamped here; the label is added by a follow-up call once
+// the PR number is known.
+func stampPRSource(body interface{}, src sourceIdentity) {
+	m, ok := body.(map[string]interface{})
+	if !ok {
+		return
+	}
+	text, _ := m["body"].(string)
+	text = stripSourceLine(text)
+	if strings.TrimSpace(text) == "" {
+		m["body"] = src.line()
+		return
+	}
+	m["body"] = src.line() + "\n\n" + text
+}
+
 // stripSourceLine removes a leading source attribution block so the server's
 // stamp replaces a client-written one instead of stacking on top of it.
 func stripSourceLine(s string) string {

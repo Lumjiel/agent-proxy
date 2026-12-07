@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 type proxyRequest struct {
@@ -120,6 +122,23 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		stampIssueSource(req.Body, src)
 	}
 
+	// PR creation carries the same obligation as issue creation (issue #37):
+	// the body's first line must be the server's attribution, not the
+	// caller's claim. The label is added after the PR exists, because
+	// GitHub's create-PR payload has no labels field.
+	var prSrc *sourceIdentity
+	if method == http.MethodPost && isPRCreatePath(req.Platform, req.Path) {
+		src, registered := s.cfg.sourceForRequest(hash)
+		if !registered {
+			s.cfg.audit(rid, fp, req.Platform, method, req.Path, 403, "source-unregistered")
+			writeErrID(w, rid, http.StatusForbidden,
+				"pull-request creation requires a source-registered token: the operator must add a line \"<sha256-hex> <app> [device]\" to the token sources file and reload")
+			return
+		}
+		stampPRSource(req.Body, src)
+		prSrc = &src
+	}
+
 	u, err := url.Parse(base + req.Path)
 	if err != nil {
 		writeErrID(w, rid, http.StatusBadRequest, "bad path: "+err.Error())
@@ -184,6 +203,61 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		wrapUpstreamError(w, rid, resp.StatusCode, raw)
 		return
 	}
+	if prSrc != nil {
+		// Buffered so the PR number is readable for the label call. PR bodies
+		// are small; the cap only guards against an upstream surprise.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		s.labelCreatedPR(r.Context(), req.Platform, req.Path, token, rid, fp, raw, prSrc)
+		return
+	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+// labelCreatedPR adds "source:<app>" to a PR the caller just created. The
+// create-PR payload cannot carry labels, so this is a second upstream call.
+// Best-effort by design: the PR already exists, and failing the caller at
+// this point would suggest the create did not happen. The outcome is audited
+// so a missing label is visible rather than silent.
+func (s *server) labelCreatedPR(ctx context.Context, platform, path, token, rid, fp string, created []byte, src *sourceIdentity) {
+	var pr struct {
+		Number int `json:"number"`
+	}
+	if json.Unmarshal(created, &pr) != nil || pr.Number <= 0 {
+		s.cfg.audit(rid, fp, platform, "PR-LABEL", path, 0, "skipped: no PR number in the create response")
+		return
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) < 3 {
+		return
+	}
+	base, _, err := s.endpoint(platform)
+	if err != nil {
+		return
+	}
+	target := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels",
+		base, url.PathEscape(parts[1]), url.PathEscape(parts[2]), pr.Number)
+	body := bytes.NewReader(mustJSON(map[string]interface{}{
+		"labels": []string{src.label()},
+	}))
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(lctx, http.MethodPost, target, body)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "agent-proxy/1.0")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := s.cfg.HTTPClient.Do(req)
+	if err != nil {
+		s.cfg.audit(rid, fp, platform, "PR-LABEL", path, 502, "label call failed: "+sanitizeUpstreamErr(err))
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	s.cfg.audit(rid, fp, platform, "PR-LABEL", path, resp.StatusCode, "")
 }

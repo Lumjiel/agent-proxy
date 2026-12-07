@@ -66,6 +66,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"message":      "commit message",
 					"branch":       "default main",
 					"expected_sha": "optional optimistic lock: 409 on mismatch; the body carries the platform's reason",
+					"issue":        "optional \"37\" or \"#37\": becomes the Issue: #37 trailer; your token's app/device are added by the server (registered tokens only) and any trailer you wrote yourself is replaced",
 				},
 			},
 			"POST /append": map[string]interface{}{
@@ -77,6 +78,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 					"text":     "plain text appended as new line(s), required",
 					"message":  "commit message",
 					"branch":   "default main",
+					"issue":    "optional \"37\" or \"#37\": Issue trailer on the append commit (registered tokens only)",
 				},
 				"response": "{\"appended_lines\":N,\"line_start\":X,\"total_lines\":Y,\"commit\":{...},\"request_id\":...}",
 				"note":     "serialized per path, content never lost; under concurrency ORDER IS NOT GUARANTEED — include timestamps in text if order matters. Missing trailing newline is normalized before append",

@@ -100,7 +100,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"GET /about":       "this document — call once at session start; no long prompt needed in memory",
 			"GET /manifest":    "full endpoint + parameter schemas when you need exact field names",
 			"GET /read":        "read one file as plaintext (server decodes base64). ?sha=1 returns the real sha for optimistic locking. Default raw on GitHub is leaner but returns empty sha.",
-			"POST /commit":     "whole-file write; pass expected_sha from /read?sha=1 for conflict-safe update (409 on mismatch)",
+			"POST /commit":     "whole-file write; pass expected_sha from /read?sha=1 for conflict-safe update (409 on mismatch); registered tokens get Source-App/Source-Device/Issue trailers written by the server (send issue=\"37\")",
 			"POST /append":     "append a line to a log file; serialized per path, returns line_start/total_lines",
 			"POST /batch-read": "fetch up to 50 files in one call (8-way concurrent) — replaces read loops",
 			"POST /proxy":      "generic GitHub/Gitee REST forwarding — any method/path/params/body, no whitelist; Issues/PR/Actions/Releases/Search all go here",

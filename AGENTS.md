@@ -10,31 +10,32 @@
 2. **执行**：建分支 `agent/<app>/<issue>-<slug>`（例如 `agent/claude-code-ios/28-push-verdict`），所有改动只落在这个分支。**直接 push 到 main 会被代理 403 拒绝**——这不是平台拒绝，是代理在转发前拦截。
 3. **提交 PR**：PR 描述必填——来源 APP 与设备、关联 issue、改动文件清单、本地验证方式、未做与风险。
 4. **合并**：CI 通过后由人点合并；CI 未过或理解有偏差时修分支而不是换分支。
-5. **溯源**：issue 自带 `source:<app>` 标签；commit 建议带 trailer（见下）。事后查 `git log --format='%(trailers)'` 或代理审计日志即可定位到端。
+5. **溯源**：issue 与 PR 自带 `source:<app>` 标签；commit 的 trailer 由服务端写、CI 逐条校验。事后查 `git log --format='%(trailers)'` 或代理审计日志即可定位到端。
 
-## 来源标注（服务端强制 + 软约束两层）
+## 来源标注（不再靠自觉：服务端强制 + CI 校验）
 
 **服务端强制的（你不用做、也做不了假）：**
 
-- 你创建的 issue，正文第一行由服务端写入 `> source: <app> · device: <device>`（以服务端识别结果为准，你自己写的会被覆盖）；`source:<app>` 标签由服务端添加，伪造的标签会被剥掉。
-- 每一次 git push、issue 创建、文件写入，审计日志都记录你的 app（按 token 指纹反查）。
-- push 告警、受保护分支拦截告警都带 `source_app` 字段。
-
-**软约束（靠你自觉，服务端不校验）：**
-
-- commit 消息末尾（与正文空一行）写 git 标准 trailer：
+- 你创建的 issue 与 PR，正文第一行由服务端写入 `> source: <app> · device: <device>`（以服务端识别结果为准，你自己写的会被覆盖）；`source:<app>` 标签由服务端添加，伪造的标签会被剥掉。**未登记令牌建 issue / PR 直接 403。**
+- **`/commit` 与 `/append` 的 trailer 由服务端写**：用登记过的令牌写文件时，服务端在提交信息末尾补
 
   ```
-  fix: 简述改动
-
-  正文（可选）。
-
   Source-App: claude-code-ios
   Source-Device: iPhone 17 Pro / iOS 26.1
   Issue: #28
   ```
 
-  服务端不解析 pack 文件、不重写你的 commit，trailer 写不写、对不对全靠你。写对它，事后溯源就不用翻日志。
+  你自己在 message 里写的 `Source-App` / `Source-Device` / `Issue:` 行会先被剥掉再补（防冒充），与正文之间保留一个空行。关联 issue 只需把号放进请求体：`{"issue": "28"}`（`28` 与 `#28` 等价）。
+- 每一次 git push、issue 创建、文件写入，审计日志都记录你的 app（按 token 指纹反查）。
+- push 告警、受保护分支拦截告警都带 `source_app` 字段。
+
+**CI 校验（`protocol-gate`，PR 上强制，红着不能合）：**
+
+- PR 新增的每条 commit 必须有 `Source-App: <app>`（小写单词、单连字符，如 `claude-code-ios`）与 `Issue: #<n>`；
+- 该 issue 必须同时带 `source:<app>`（与 trailer 一致）和 `approved` 两个标签；
+- 不合规时 job 逐条报出「哪条 commit、哪条规则、怎么修」。
+
+**唯一还要你自己写的场景**：绕过 `/commit`、直接用 git 推分支。这时 trailer 仍按上面的格式自己写，CI 一样校验。
 
 ## 分支与 push 规则
 

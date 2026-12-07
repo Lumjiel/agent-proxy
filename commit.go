@@ -22,6 +22,7 @@ type commitRequest struct {
 	Message     string `json:"message"`
 	Branch      string `json:"branch"`
 	ExpectedSha string `json:"expected_sha"` // optional optimistic lock
+	Issue       string `json:"issue"`        // optional "#<n>"; becomes the Issue trailer
 }
 
 func mustJSON(v interface{}) []byte {
@@ -128,6 +129,15 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 	base, token, err := s.endpoint(req.Platform)
 	if err != nil {
 		return http.StatusBadRequest, mustJSON(map[string]string{"error": err.Error(), "request_id": rid})
+	}
+
+	// Attribution (issue #37): a registered token gets its trailer written by
+	// the server, so the commit can be traced back even if the agent never
+	// read AGENTS.md. Unregistered tokens keep the old behaviour — their
+	// messages pass through untouched, which is why this cannot break callers
+	// that predate the protocol.
+	if src := s.cfg.sourceByFP(fp); src != nil {
+		req.Message = stampCommitMessage(req.Message, *src, req.Issue)
 	}
 
 	sha, err := s.lookupSHA(ctx, req.Platform, req.Owner, req.Repo, req.Path, req.Branch, token, req.ExpectedSha)
