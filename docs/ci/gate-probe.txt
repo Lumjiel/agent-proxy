@@ -1,0 +1,2 @@
+protocol-gate probe: this commit deliberately lacks Source-App/Issue trailers.
+Delete with the test branch.
