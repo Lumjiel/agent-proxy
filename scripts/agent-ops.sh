@@ -6,7 +6,7 @@
 set -u
 
 LOG=/var/log/agent-ops.log
-SOURCE="${AGENT_OPS_SOURCE:-unknown}"
+SOURCE="unknown"
 
 log() {
   # $1 = exit code. One JSON line; request_id lets both sides correlate.
@@ -23,7 +23,7 @@ shift || true
 case "$ACTION" in
   logs)
     # usage: logs <lines 1-500> <service> <request_id>
-    LINES="${1:-}"; SERVICE="${2:-}"; RID="${3:-unknown}"
+    LINES="${1:-}"; SERVICE="${2:-}"; RID="${3:-unknown}"; SOURCE="${4:-unknown}"
     case "$LINES" in
       ''|*[!0-9]*) die "lines must be an integer 1-500" ;;
     esac
@@ -36,7 +36,7 @@ case "$ACTION" in
     ;;
   test)
     # usage: test <service> <request_id> — read-only health check
-    SERVICE="${1:-}"; RID="${2:-unknown}"
+    SERVICE="${1:-}"; RID="${2:-unknown}"; SOURCE="${3:-unknown}"
     case "$SERVICE" in
       ''|*[!A-Za-z0-9@._-]*) die "bad service name" ;;
     esac

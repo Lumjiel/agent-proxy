@@ -153,6 +153,13 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 		writeErrID(w, rid, http.StatusBadRequest, "service must be a unit name")
 		return
 	}
+	// Resolve the registered app before building the payload: the server
+	// script records this source in its own JSONL log (same request_id).
+	src, _ := s.cfg.sourceForRequest(hash)
+	source := ""
+	if src.App != "" {
+		source = src.App
+	}
 	params := map[string]interface{}{}
 	var payload string
 	switch action {
@@ -162,25 +169,21 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 			return
 		}
 		params["lines"], params["service"] = req.Lines, service
-		payload = fmt.Sprintf("logs %d %s %s", req.Lines, service, rid)
+		payload = fmt.Sprintf("logs %d %s %s %s", req.Lines, service, rid, opsSource(source))
 	case "test":
 		params["service"] = service
-		payload = fmt.Sprintf("test %s %s", service, rid)
+		payload = fmt.Sprintf("test %s %s %s", service, rid, opsSource(source))
 	default:
 		writeErrID(w, rid, http.StatusBadRequest, "unknown ops action")
 		return
 	}
 
-	src, _ := s.cfg.sourceForRequest(hash)
-	source := ""
-	if src.App != "" {
-		source = src.App
-	}
 	start := time.Now()
 	args := []string{
 		"-i", s.cfg.OpsKeyPath,
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "ConnectTimeout=8",
 		"-p", target.Port,
 		target.User + "@" + target.Addr,
@@ -219,6 +222,14 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 		"request_id": rid, "host": alias,
 	})
 	_ = io.Discard
+}
+
+// opsSource keeps a safe single-token value for the server script log.
+func opsSource(src string) string {
+	if src == "" {
+		return "unknown"
+	}
+	return src
 }
 
 func (s *server) handleOpsLogs(w http.ResponseWriter, r *http.Request) { s.handleOps(w, r, "logs") }

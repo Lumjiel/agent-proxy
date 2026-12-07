@@ -155,7 +155,7 @@ func TestOpsBuildsSafeSSHArgvAndLogs(t *testing.T) {
 	if !strings.Contains(argv, "-i /fake/ops_key") || !strings.Contains(argv, "root@1.2.3.4") {
 		t.Errorf("argv missing key/target: %q", argv)
 	}
-	if !strings.Contains(argv, "logs 12 sing-box "+got.RID) {
+	if !strings.Contains(argv, "logs 12 sing-box "+got.RID+" personal-agent") {
 		t.Errorf("payload missing or wrong: %q", argv)
 	}
 	if strings.Contains(argv, "sh -c") || strings.Contains(argv, ";") {
