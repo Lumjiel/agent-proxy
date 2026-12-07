@@ -52,6 +52,10 @@ func testConfig(t *testing.T, tokens map[string]string) *config {
 		HTTPClient:    &http.Client{Transport: tr, Timeout: 15 * time.Second},
 		AuditFile:     audit,
 		AuditLog:      audit.Name(),
+		sources:       newSourcesLookup(),
+		// Tests opt out of branch protection explicitly when they need to
+		// push a protected ref; the production default (main) stays on.
+		ProtectedBranches: []string{"main"},
 	}
 	// Same redirect policy as production: the relay hands redirects back.
 	c.GitClient = &http.Client{
@@ -573,6 +577,10 @@ func TestGitRelayEndToEnd(t *testing.T) {
 	cfg := testConfig(t, map[string]string{"tok-rw": "rw", "tok-ro": "ro"})
 	cfg.GitHubToken = "gh-real-token"
 	cfg.GitHubGitBase = origin.URL
+	// The end-to-end suite exercises plain relay behaviour — clone, push,
+	// force-push, deletion — against a disposable origin. Branch protection
+	// deliberately stays off here; collab_test.go covers it end to end.
+	cfg.ProtectedBranches = nil
 	p := newTestProxy(t, cfg)
 	host := strings.TrimPrefix(p.URL, "http://")
 	remote := func(tok string) string {

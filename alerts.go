@@ -43,7 +43,11 @@ type alert struct {
 	Refs    []alertRef `json:"refs,omitempty"`
 	TokenFP string     `json:"token_fp,omitempty"`
 	Source  string     `json:"source,omitempty"`
-	Verdict string     `json:"verdict,omitempty"` // push only: accepted | rejected | partial | unknown
+	// SourceApp is the registered app identity behind the token (issue #30),
+	// resolved by the server from its source table — never claimed by the
+	// client. Source stays the origin IP; they are different facts.
+	SourceApp string `json:"source_app,omitempty"`
+	Verdict   string `json:"verdict,omitempty"` // push only: accepted | rejected | partial | unknown
 
 	key string // cooldown identity, never sent
 }
@@ -217,15 +221,26 @@ func oneLine(s string, maxRunes int) string {
 
 // pushAlert describes a push for the operator: what the client asked to
 // change and, when the platform's report was seen, what the platform decided.
+// src is the registered app identity behind the token (nil when unregistered).
 // It reports false when there is nothing worth saying.
-func pushAlert(r *http.Request, fp, platform, owner, repo string, httpStatus int, refs []alertRef, rep *pushReport, complete bool) (alert, bool) {
+func pushAlert(r *http.Request, fp string, src *sourceIdentity, platform, owner, repo string, httpStatus int, refs []alertRef, rep *pushReport, complete bool) (alert, bool) {
 	who := fmt.Sprintf("%s/%s on %s by token %s", owner, repo, platform, fp)
+	if src != nil {
+		who += " via " + src.App
+	}
+	appField := func(a *alert) {
+		if src != nil {
+			a.SourceApp = src.App
+		}
+	}
 	if httpStatus/100 != 2 {
-		return alert{
+		a := alert{
 			Event: "push", Verdict: "rejected", Repo: owner + "/" + repo, Refs: refs, TokenFP: fp, Source: clientIP(r),
 			Text: "push REFUSED by the platform (HTTP " + strconv.Itoa(httpStatus) + "): " + who,
 			key:  "push|" + platform + "|" + owner + "/" + repo + "|rejected|",
-		}, true
+		}
+		appField(&a)
+		return a, true
 	}
 	// Nothing was asked of the platform and nothing came back: not news.
 	if len(refs) == 0 && rep.verdictCount() == 0 {
@@ -233,6 +248,7 @@ func pushAlert(r *http.Request, fp, platform, owner, repo string, httpStatus int
 	}
 
 	a := alert{Event: "push", Repo: owner + "/" + repo, TokenFP: fp, Source: clientIP(r)}
+	appField(&a)
 	accepted, refused, unseen := 0, 0, 0
 	var parts, notable []string
 	for _, ref := range refs {
@@ -299,6 +315,47 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// firstProtectedRef returns the first pushed ref that names a protected
+// branch, or "" when the push touches none of them. Branch protection lives
+// at the relay because the ref names are plaintext in the push command list
+// (issue #30, acceptance 2): no pack parsing involved.
+func firstProtectedRef(refs []alertRef, protected []string) string {
+	if len(protected) == 0 || len(refs) == 0 {
+		return ""
+	}
+	for _, ref := range refs {
+		for _, b := range protected {
+			if ref.Ref == "refs/heads/"+b {
+				return ref.Ref
+			}
+		}
+	}
+	return ""
+}
+
+// protectedRefAlert tells the operator that a client tried to push a
+// protected ref through the relay. The attempt never reached the platform:
+// the relay turned it away, so the cooldown must not be dodgeable by
+// varying the ref — the key stays at repo level.
+func protectedRefAlert(r *http.Request, fp string, src *sourceIdentity, platform, owner, repo string, blocked string, refs []alertRef) alert {
+	who := fmt.Sprintf("%s/%s on %s by token %s", owner, repo, platform, fp)
+	if src != nil {
+		who += " via " + src.App
+	}
+	a := alert{
+		Event: "push_refused", Verdict: "blocked-protected", Repo: owner + "/" + repo,
+		TokenFP: fp, Source: clientIP(r), Refs: refs,
+		Text: "protected-ref push BLOCKED at the relay (never reached the platform): " + who +
+			" — " + safeRef(blocked),
+		key: "push_refused|" + platform + "|" + owner + "/" + repo,
+	}
+	if src != nil {
+		a.SourceApp = src.App
+	}
+	a.Text = oneLine(a.Text, 4000)
+	return a
 }
 
 type readCloser struct {

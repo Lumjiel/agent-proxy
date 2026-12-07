@@ -185,6 +185,20 @@ ALERT_WEBHOOK_FORMAT=feishu        # json（默认）| feishu | wecom | dingtalk
 
 `json` 格式原样发送 `{"event","text","ts","repo","refs","token_fp","source"}`，适合接自己的服务。发送在后台进行，失败只记日志，不影响触发它的请求；告警里只有令牌指纹，没有令牌。
 
+## 多 Agent 协作协议
+
+多个 APP 端 Agent 经同一代理写仓库时，来源必须可溯源（issue #30）。三层约束，一层比一层硬：
+
+1. **`/about` 手册带协议章节**（软约束）：每个 agent 会话开始都会读它，改一处全员生效；
+2. **仓库根 `AGENTS.md`**（中约束）：五步流程、分支命名、commit trailer 规范，随代码版本演进；
+3. **服务端硬约束**（强制，不靠 agent 自觉）：
+   - **来源登记**：`TOKEN_SOURCES_FILE`（默认 `./token_sources.txt`）每行 `<sha256> <app> [device]`，令牌 → APP 身份。未登记的令牌**创建 issue 直接 403**；
+   - **issue 自动标注**：建 issue 时服务端在正文首行写入 `> source: <app> · device: <device>` 并加 `source:<app>` 标签——以服务端按 token 反查的结果为准，客户端伪造的来源行和标签会被覆盖/剥除；
+   - **分支保护**：默认 `main` 禁止经代理直接 push（403 + 可读原因），`PROTECTED_BRANCHES=main,release` 可配多个、`off` 关闭；拦截尝试会触发 `push_refused` 告警；
+   - **全程留痕**：审计日志每行带 `source` 字段，push 告警带 `source_app`——commit trailer 由 agent 按 `AGENTS.md` 自填（软约束），服务端不解析 pack 文件。
+
+部署时给每个 APP 发独立 token 并登记来源；改完两个文件 `kill -HUP` 一起热生效。
+
 ## 服务器加固清单
 
 代理层不限制 Agent 能做什么，所以真正要守住的只有一件事：**这台服务器是唯一持有真密钥的机器**。下面几项不减少任何便利，只保护服务器自己。清单是通用做法，没有在具体服务器上逐项验证过。

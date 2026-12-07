@@ -47,6 +47,14 @@ type config struct {
 	TokenCacheMu sync.RWMutex
 	HTTPClient   *http.Client
 
+	// Collaboration protocol (issue #30): which app is behind each token.
+	SourceFile string
+	sources    *sourcesLookup
+
+	// Branches agents may not push to through the relay, whatever the
+	// platform would say. Default ["main"]; "off" disables.
+	ProtectedBranches []string
+
 	// Git smart-HTTP relay: this server acts as the agent's git remote.
 	GitHubGitBase string
 	GiteeGitBase  string
@@ -193,10 +201,13 @@ func loadConfig() (*config, error) {
 		Timeout:     time.Duration(timeoutSec) * time.Second,
 		TokenFile:   strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
 		TokenHashes: strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
+		SourceFile:  envOr("TOKEN_SOURCES_FILE", "./token_sources.txt"),
 		AuditFile:   af,
 		TokenCache:  make(map[string]tokenScope),
 		HTTPClient:  &http.Client{Timeout: time.Duration(timeoutSec) * time.Second, Transport: restTransport},
 	}
+	c.sources = newSourcesLookup()
+	c.ProtectedBranches = protectBranches()
 	c.githubProxyURL = githubProxy
 	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", defaultGitHubGitBase), "/")
 	c.GiteeGitBase = strings.TrimRight(envOr("GITEE_GIT_BASE", defaultGiteeGitBase), "/")
@@ -335,6 +346,10 @@ func (c *config) reloadTokens() error {
 	c.TokenCacheMu.Lock()
 	c.TokenCache = set
 	c.TokenCacheMu.Unlock()
+	// One SIGHUP refreshes both tables: tokens and their source registry.
+	if err := c.reloadSources(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -357,6 +372,7 @@ func (c *config) audit(rid, fp, platform, method, reqPath string, status int, no
 		"ts":       time.Now().UTC().Format(time.RFC3339),
 		"rid":      rid,
 		"token_fp": fp,
+		"source":   c.sourceField(fp),
 		"platform": platform,
 		"method":   method,
 		"path":     reqPath,

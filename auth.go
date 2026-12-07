@@ -45,6 +45,14 @@ type server struct {
 }
 
 func (s *server) authenticate(r *http.Request) (string, tokenScope, bool) {
+	fp, _, scope, ok := s.authenticateHash(r)
+	return fp, scope, ok
+}
+
+// authenticateHash also returns the token's full sha256 so callers can
+// resolve the registered source identity (issue #30). Most handlers only
+// need the fingerprint; /proxy and /git need attribution.
+func (s *server) authenticateHash(r *http.Request) (fp, hash string, scope tokenScope, ok bool) {
 	token := ""
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(h), "bearer ") {
 		token = strings.TrimSpace(h[7:])
@@ -64,15 +72,16 @@ func (s *server) authenticate(r *http.Request) (string, tokenScope, bool) {
 		token = r.URL.Query().Get("token")
 	}
 	if token == "" {
-		return "", "", false
+		return "", "", "", false
 	}
-	scope, ok := s.cfg.tokenScopeOf(token)
-	if !ok {
-		fp := fingerprint(token)
+	hash = hashToken(token)
+	scope, found := s.cfg.tokenScopeOf(token)
+	if !found {
+		fp = fingerprint(token)
 		s.cfg.noteAuthFailure(r, fp)
-		return fp, "", false
+		return fp, hash, "", false
 	}
-	return fingerprint(token), scope, true
+	return fingerprint(token), hash, scope, true
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
