@@ -45,11 +45,21 @@ type config struct {
 	AuditFile    *os.File
 	TokenCache   map[string]tokenScope
 	TokenCacheMu sync.RWMutex
+	// ops-scoped tokens may be bound to a single host alias. Keyed by the
+	// same sha256 as TokenCache; only populated for ":ops:<host>" entries.
+	OpsTokenHost map[string]string
 	HTTPClient   *http.Client
 
 	// Collaboration protocol (issue #30): which app is behind each token.
 	SourceFile string
 	sources    *sourcesLookup
+
+	// Server ops (issue #31): ops-scoped tokens may be bound to one host.
+	OpsHostsFile string
+	opsHosts     map[string]opsHost // alias -> target
+	opsHostsMu   sync.RWMutex
+	OpsKeyPath   string // SSH private key, used by /ops
+	OpsSSHPath   string // ssh binary; empty = "ssh" on PATH (tests inject a fake)
 
 	// Branches agents may not push to through the relay, whatever the
 	// platform would say. Default ["main"]; "off" disables.
@@ -191,22 +201,26 @@ func loadConfig() (*config, error) {
 	gitTransport.ResponseHeaderTimeout = 120 * time.Second
 
 	c := &config{
-		GitHubToken: strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
-		GiteeToken:  strings.TrimSpace(os.Getenv("GITEE_TOKEN")),
-		GitHubBase:  strings.TrimRight(envOr("GITHUB_API_BASE", defaultGitHubBase), "/"),
-		GiteeBase:   strings.TrimRight(envOr("GITEE_API_BASE", defaultGiteeBase), "/"),
-		ListenAddr:  envOr("LISTEN_ADDR", defaultListen),
-		AuditLog:    envOr("AUDIT_LOG", defaultAudit),
-		MaxBody:     int64(maxMB) * 1024 * 1024,
-		Timeout:     time.Duration(timeoutSec) * time.Second,
-		TokenFile:   strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
-		TokenHashes: strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
-		SourceFile:  envOr("TOKEN_SOURCES_FILE", "./token_sources.txt"),
-		AuditFile:   af,
-		TokenCache:  make(map[string]tokenScope),
-		HTTPClient:  &http.Client{Timeout: time.Duration(timeoutSec) * time.Second, Transport: restTransport},
+		GitHubToken:  strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
+		GiteeToken:   strings.TrimSpace(os.Getenv("GITEE_TOKEN")),
+		GitHubBase:   strings.TrimRight(envOr("GITHUB_API_BASE", defaultGitHubBase), "/"),
+		GiteeBase:    strings.TrimRight(envOr("GITEE_API_BASE", defaultGiteeBase), "/"),
+		ListenAddr:   envOr("LISTEN_ADDR", defaultListen),
+		AuditLog:     envOr("AUDIT_LOG", defaultAudit),
+		MaxBody:      int64(maxMB) * 1024 * 1024,
+		Timeout:      time.Duration(timeoutSec) * time.Second,
+		TokenFile:    strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
+		TokenHashes:  strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
+		SourceFile:   envOr("TOKEN_SOURCES_FILE", "./token_sources.txt"),
+		OpsHostsFile: envOr("OPS_HOSTS_FILE", "./ops_hosts.txt"),
+		OpsKeyPath:   envOr("OPS_KEY_FILE", "./ops_key"),
+		AuditFile:    af,
+		TokenCache:   make(map[string]tokenScope),
+		OpsTokenHost: make(map[string]string),
+		HTTPClient:   &http.Client{Timeout: time.Duration(timeoutSec) * time.Second, Transport: restTransport},
 	}
 	c.sources = newSourcesLookup()
+	c.opsHosts = map[string]opsHost{}
 	c.ProtectedBranches = protectBranches()
 	c.githubProxyURL = githubProxy
 	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", defaultGitHubGitBase), "/")
@@ -294,28 +308,44 @@ func hashToken(t string) string {
 }
 
 func (c *config) reloadTokens() error {
-	// Token file line format: "<sha256-hex>" or "<sha256-hex>:ro" or "<sha256-hex>:rw".
-	// Bare hash (legacy) defaults to rw.
-	parse := func(line string) (string, tokenScope, bool) {
+	// Token file line format:
+	//   "<sha256-hex>"                  (rw, legacy)
+	//   "<sha256-hex>:ro" | ":rw"
+	//   "<sha256-hex>:ops"              (server ops, any configured host)
+	//   "<sha256-hex>:ops:<host-alias>" (server ops, bound to one host)
+	// A rejected line is never echoed: an operator who pasted a real
+	// token instead of its hash must not have it copied into the log.
+	parse := func(line string) (hash string, scope tokenScope, host string, ok bool) {
 		h := strings.ToLower(strings.TrimSpace(line))
 		if h == "" || strings.HasPrefix(h, "#") {
-			return "", "", false
+			return "", "", "", false
 		}
-		scope := scopeRW
+		scope = scopeRW
 		if i := strings.LastIndex(h, ":"); i == 64 {
-			suffix := strings.ToLower(strings.TrimSpace(h[i+1:]))
-			if suffix != "ro" && suffix != "rw" {
-				return "", "", false
+			suffix := strings.TrimSpace(h[i+1:])
+			h = h[:64]
+			switch {
+			case suffix == "ro" || suffix == "rw":
+				scope = tokenScope(suffix)
+			case suffix == "ops":
+				scope = scopeOPS
+			case strings.HasPrefix(suffix, "ops:"):
+				scope = scopeOPS
+				host = strings.TrimSpace(strings.TrimPrefix(suffix, "ops:"))
+				if !opsAliasRe.MatchString(host) {
+					return "", "", "", false
+				}
+			default:
+				return "", "", "", false
 			}
-			scope = tokenScope(suffix)
-			h = h[:i]
 		}
-		if len(h) != 64 {
-			return "", "", false
+		if len(h) != 64 || !isHashHex(h) {
+			return "", "", "", false
 		}
-		return h, scope, true
+		return h, scope, host, true
 	}
 	set := make(map[string]tokenScope)
+	opsHosts := map[string]string{}
 	if c.TokenFile != "" {
 		data, err := os.ReadFile(c.TokenFile)
 		if err != nil {
@@ -324,20 +354,26 @@ func (c *config) reloadTokens() error {
 		// A rejected line is never echoed: an operator who pasted a real
 		// token instead of its hash must not have it copied into the log.
 		for i, line := range strings.Split(string(data), "\n") {
-			h, scope, ok := parse(line)
+			h, scope, host, ok := parse(line)
 			if ok {
 				set[h] = scope
+				if host != "" {
+					opsHosts[h] = host
+				}
 			} else if strings.TrimSpace(line) != "" {
-				return fmt.Errorf("TOKEN_HASH_FILE line %d is not a token hash (64 hex characters, optionally followed by :ro or :rw)", i+1)
+				return fmt.Errorf("TOKEN_HASH_FILE line %d is not a token hash (64 hex characters, optionally followed by :ro, :rw, :ops or :ops:<host>)", i+1)
 			}
 		}
 	} else if c.TokenHashes != "" {
 		for i, line := range strings.Split(c.TokenHashes, ",") {
-			h, scope, ok := parse(line)
+			h, scope, host, ok := parse(line)
 			if !ok {
-				return fmt.Errorf("PROXY_TOKEN_HASHES entry %d is not a token hash (64 hex characters, optionally followed by :ro or :rw)", i+1)
+				return fmt.Errorf("PROXY_TOKEN_HASHES entry %d is not a token hash (64 hex characters, optionally followed by :ro, :rw, :ops or :ops:<host>)", i+1)
 			}
 			set[h] = scope
+			if host != "" {
+				opsHosts[h] = host
+			}
 		}
 	}
 	if len(set) == 0 {
@@ -345,9 +381,13 @@ func (c *config) reloadTokens() error {
 	}
 	c.TokenCacheMu.Lock()
 	c.TokenCache = set
+	c.OpsTokenHost = opsHosts
 	c.TokenCacheMu.Unlock()
-	// One SIGHUP refreshes both tables: tokens and their source registry.
+	// One SIGHUP refreshes tokens, their source registry and the ops host table.
 	if err := c.reloadSources(); err != nil {
+		return err
+	}
+	if err := c.reloadOpsHosts(); err != nil {
 		return err
 	}
 	return nil

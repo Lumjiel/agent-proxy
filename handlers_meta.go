@@ -7,7 +7,7 @@ import (
 )
 
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	scopes := map[string]int{"ro": 0, "rw": 0}
+	scopes := map[string]int{"ro": 0, "rw": 0, "ops": 0}
 	s.cfg.TokenCacheMu.RLock()
 	for _, sc := range s.cfg.TokenCache {
 		scopes[string(sc)]++
@@ -107,7 +107,9 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 				"response":    "{\"ref\",\"count\",\"failed\",\"partial\",\"total_ms\",\"results\":[{path,status,sha,size,content?,error?}]}",
 				"concurrency": "8 parallel upstream fetches",
 			},
-			"GET /health": "liveness, no auth; includes token_scopes {ro:n,rw:n}",
+			"POST /ops/logs": "server ops (ops-scoped token only): {host:<alias>,lines:1-500,service:<unit>} -> journalctl tail; see /about protocol",
+			"POST /ops/test": "server ops (ops-scoped token only): {host:<alias>,service:<unit>} -> is-active + MainPID",
+			"GET /health":    "liveness, no auth; includes token_scopes {ro:n,rw:n,ops:n}",
 		},
 		"limits": map[string]string{
 			"body":            fmt.Sprintf("%d MB", s.cfg.MaxBody/(1024*1024)),
