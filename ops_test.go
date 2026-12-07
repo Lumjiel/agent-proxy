@@ -40,10 +40,10 @@ func fakeSSH(t *testing.T) (string, string) {
 	var script string
 	if runtime.GOOS == "windows" {
 		bin = filepath.Join(dir, "fake-ssh.bat")
-		script = "@echo off\r\necho %* > \"" + log + "\"\r\necho fake journal output\r\nexit /b 0\r\n"
+		script = "@echo off\r\necho %* >> \"" + log + "\"\r\necho fake journal output\r\nexit /b 0\r\n"
 	} else {
 		bin = filepath.Join(dir, "fake-ssh")
-		script = "#!/bin/sh\nprintf '%s\\n' \"$*\" > " + log + "\necho fake journal output\nexit 0\n"
+		script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\necho fake journal output\nexit 0\n"
 	}
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -229,5 +229,54 @@ func TestOpsTokenParsingWithHostBinding(t *testing.T) {
 		if err := cfg.reloadTokens(); err == nil {
 			t.Errorf("accepted bad line %q", bad)
 		}
+	}
+}
+
+func TestOpsDeployAndRestart(t *testing.T) {
+	sshBin, log := fakeSSH(t)
+	cfg := opsTestConfig(t, map[string]tokenScope{"opstok": scopeOPS}, nil)
+	cfg.OpsSSHPath = sshBin
+	p := newTestProxy(t, cfg)
+	post := func(path, body string) *http.Response {
+		return doReq(t, http.MethodPost, p.URL+path,
+			map[string]string{"Authorization": "Bearer opstok", "Content-Type": "application/json"},
+			[]byte(body))
+	}
+
+	// Ref validation (issue #39 §1): sha / main allowed, everything else refused
+	// before any SSH is attempted.
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"host":"sh","ref":"main"}`, 200},
+		{`{"host":"sh","ref":"` + strings.Repeat("a", 40) + `"}`, 200},
+		{`{"host":"sh","ref":"origin/main"}`, 400},
+		{`{"host":"sh","ref":"feature-x"}`, 400},
+		{`{"host":"sh","ref":"main;id"}`, 400},
+		{`{"host":"sh","ref":""}`, 400},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			if resp := post("/ops/deploy", tc.body); resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d: %s", resp.StatusCode, tc.want, bodyOf(t, resp))
+			}
+		})
+	}
+	// restart passes a service through.
+	if resp := post("/ops/restart", `{"host":"sh","service":"agent-proxy"}`); resp.StatusCode != 200 {
+		t.Errorf("restart: status = %d, want 200", resp.StatusCode)
+	}
+
+	// Payloads reach the fake ssh with positional args and no shell.
+	argvBytes, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := string(argvBytes)
+	if !strings.Contains(argv, "deploy main") || !strings.Contains(argv, "restart agent-proxy") {
+		t.Errorf("payload wrong: %q", argv)
+	}
+	if strings.Contains(argv, "sh -c") {
+		t.Errorf("argv must not use a shell string: %q", argv)
 	}
 }

@@ -103,6 +103,8 @@ func newHandler(s *server) http.Handler {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/ops/logs", s.handleOpsLogs)
 	mux.HandleFunc("/ops/test", s.handleOpsTest)
+	mux.HandleFunc("/ops/restart", s.handleOpsRestart)
+	mux.HandleFunc("/ops/deploy", s.handleOpsDeploy)
 	mux.HandleFunc("/git/", s.handleGit)
 	mux.HandleFunc("/about", s.handleAbout)
 	mux.HandleFunc("/manifest", s.handleManifest)

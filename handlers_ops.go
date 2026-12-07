@@ -24,6 +24,9 @@ var (
 	opsAliasRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,30}$`)
 	opsHostRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	hashRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// deploy refs: a commit sha (40 or 64 hex) or literally "main". No
+	// free-form branch names, no "origin/xxx" variants (issue #39 §1).
+	opsRefRe = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64}|main)$`)
 )
 
 func isHashHex(s string) bool { return hashRe.MatchString(s) }
@@ -111,6 +114,7 @@ type opsRequest struct {
 	Host    string `json:"host"`
 	Lines   int    `json:"lines"`
 	Service string `json:"service"`
+	Ref     string `json:"ref"` // deploy only: 40/64-hex sha or "main"
 }
 
 // handleOps is the common implementation. action is one of "logs"/"test".
@@ -148,11 +152,6 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 		writeErrID(w, rid, http.StatusForbidden, "this ops token is bound to host "+bound)
 		return
 	}
-	service := strings.TrimSpace(req.Service)
-	if !opsHostRe.MatchString(service) {
-		writeErrID(w, rid, http.StatusBadRequest, "service must be a unit name")
-		return
-	}
 	// Resolve the registered app before building the payload: the server
 	// script records this source in its own JSONL log (same request_id).
 	src, _ := s.cfg.sourceForRequest(hash)
@@ -164,6 +163,11 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 	var payload string
 	switch action {
 	case "logs":
+		service := strings.TrimSpace(req.Service)
+		if !opsHostRe.MatchString(service) {
+			writeErrID(w, rid, http.StatusBadRequest, "service must be a unit name")
+			return
+		}
 		if req.Lines < 1 || req.Lines > 500 {
 			writeErrID(w, rid, http.StatusBadRequest, "lines must be 1-500")
 			return
@@ -171,8 +175,30 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 		params["lines"], params["service"] = req.Lines, service
 		payload = fmt.Sprintf("logs %d %s %s %s", req.Lines, service, rid, opsSource(source))
 	case "test":
+		service := strings.TrimSpace(req.Service)
+		if !opsHostRe.MatchString(service) {
+			writeErrID(w, rid, http.StatusBadRequest, "service must be a unit name")
+			return
+		}
 		params["service"] = service
 		payload = fmt.Sprintf("test %s %s %s", service, rid, opsSource(source))
+	case "restart":
+		service := strings.TrimSpace(req.Service)
+		if !opsHostRe.MatchString(service) {
+			writeErrID(w, rid, http.StatusBadRequest, "service must be a unit name")
+			return
+		}
+		params["service"] = service
+		payload = fmt.Sprintf("restart %s %s %s", service, rid, opsSource(source))
+	case "deploy":
+		ref := strings.ToLower(strings.TrimSpace(req.Ref))
+		if !opsRefRe.MatchString(ref) {
+			writeErrID(w, rid, http.StatusBadRequest,
+				"ref must be a 40/64-hex commit sha or \"main\"; arbitrary branch names are refused so only merged, CI-tested code reaches the server")
+			return
+		}
+		params["ref"] = ref
+		payload = fmt.Sprintf("deploy %s %s %s", ref, rid, opsSource(source))
 	default:
 		writeErrID(w, rid, http.StatusBadRequest, "unknown ops action")
 		return
@@ -234,6 +260,10 @@ func opsSource(src string) string {
 
 func (s *server) handleOpsLogs(w http.ResponseWriter, r *http.Request) { s.handleOps(w, r, "logs") }
 func (s *server) handleOpsTest(w http.ResponseWriter, r *http.Request) { s.handleOps(w, r, "test") }
+func (s *server) handleOpsRestart(w http.ResponseWriter, r *http.Request) {
+	s.handleOps(w, r, "restart")
+}
+func (s *server) handleOpsDeploy(w http.ResponseWriter, r *http.Request) { s.handleOps(w, r, "deploy") }
 
 // opsHostNames lists registered aliases for /about (sorted, stable).
 func (c *config) opsHostNames() []string {
