@@ -378,3 +378,62 @@ func TestAFakeGzipBodyIsForwardedUntouched(t *testing.T) {
 		t.Errorf("the platform received %d bytes, want the original %d byte for byte", len(up.last().body), len(body))
 	}
 }
+
+// End-to-end with a real git client and branch protection ON: this is the
+// combination that caught nothing until it ran live — plain-body unit tests
+// pass and the main end-to-end suite runs unprotected, while every real push
+// (which real git gzips) sailed past the guard. Skip conditions match
+// TestGitRelayEndToEnd: no git / no git-http-backend means skipped, and CI
+// is the authority there.
+func TestGitRelayProtectedBranchEndToEnd(t *testing.T) {
+	gitHTTPBackend(t)
+	scratch := t.TempDir()
+	g := newGitRunner(t)
+	backend := gitHTTPBackend(t)
+	repos := filepath.Join(scratch, "platform")
+	bare := filepath.Join(repos, "acme", "demo.git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origin := startGitOrigin(t, backend, repos, "Basic "+basicAuth("x-access-token", "gh-real-token"))
+	g.must(scratch, "init", "-q", "--bare", "-b", "main", bare)
+	g.must(scratch, "config", "-f", filepath.Join(bare, "config"), "http.receivepack", "true")
+	seed := filepath.Join(scratch, "seed")
+	g.must(scratch, "init", "-q", "-b", "main", seed)
+	writeFile(t, filepath.Join(seed, "README.md"), "# demo")
+	g.must(seed, "add", "README.md")
+	g.must(seed, "commit", "-q", "-m", "init")
+	g.must(seed, "push", "-q", bare, "main")
+	seedSHA := g.must(seed, "rev-parse", "HEAD")
+
+	cfg := testConfig(t, map[string]string{"tok-rw": "rw"})
+	cfg.GitHubToken = "gh-real-token"
+	cfg.GitHubGitBase = origin.URL
+	cfg.ProtectedBranches = []string{"main"}
+	p := newTestProxy(t, cfg)
+	host := strings.TrimPrefix(p.URL, "http://")
+	remote := "http://tok-rw@" + host + "/git/github/acme/demo.git"
+
+	work := filepath.Join(scratch, "work")
+	g.must(scratch, "clone", "-q", remote, work)
+	g.must(work, "config", "user.email", "verify@localhost")
+	g.must(work, "config", "user.name", "verify")
+	writeFile(t, filepath.Join(work, "change.txt"), "content")
+	g.must(work, "add", "-A")
+	g.must(work, "commit", "-q", "-m", "try main")
+
+	// A real push to the protected branch must be refused by the relay, and
+	// the branch must not move.
+	if _, err := g.run(work, "push", "origin", "main"); err == nil {
+		t.Fatalf("a real git push to main went through; the guard never fired")
+	}
+	if got := g.must(bare, "rev-parse", "refs/heads/main"); got != seedSHA {
+		t.Fatalf("platform main moved to %s, want %s", got[:10], seedSHA[:10])
+	}
+
+	// The same client pushing a feature branch goes through untouched.
+	g.must(work, "push", "-q", "origin", "HEAD:refs/heads/agent/verify/guard")
+	if got := g.must(bare, "rev-parse", "refs/heads/agent/verify/guard"); got[:10] != g.must(work, "rev-parse", "HEAD")[:10] {
+		t.Fatalf("the feature-branch push did not arrive intact")
+	}
+}
