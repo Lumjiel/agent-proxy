@@ -95,11 +95,21 @@ func (c *config) boundHost(hash string) string {
 
 // opsAudit writes one JSON line on the proxy side. Fields mirror what the
 // server script logs; request_id is the join key between the two.
-func (c *config) opsAudit(rid, source, fp, host, action string, params map[string]interface{}, exitCode int, ms int64) {
+func (c *config) opsAudit(rid, source, fp, host, action string, params map[string]interface{}, exitCode int, ms int64, output string) {
 	rec := map[string]interface{}{
 		"ts": time.Now().UTC().Format(time.RFC3339), "rid": rid,
 		"source_app": source, "token_fp": fp, "host": host, "action": action,
 		"params": params, "exit_code": exitCode, "duration_ms": ms,
+	}
+	// Fire-and-forget actions (deploy/restart) have no HTTP response to
+	// carry their outcome, so the audit line IS the result record: keep a
+	// short output digest (server-side deploy lines, error messages).
+	if output != "" {
+		output = strings.TrimSpace(output)
+		if len(output) > 500 {
+			output = output[:500] + "...[truncated]"
+		}
+		rec["output"] = output
 	}
 	b, _ := json.Marshal(rec)
 	// Reuse the existing audit file handle; it is opened 0600 and mutex-held.
@@ -240,7 +250,7 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 					exit = -1
 				}
 			}
-			s.cfg.opsAudit(rid, source, fp, alias, action, params, exit, int64(time.Since(start).Milliseconds()))
+			s.cfg.opsAudit(rid, source, fp, alias, action, params, exit, int64(time.Since(start).Milliseconds()), out.String()+errOut.String())
 			if exit != 0 {
 				s.cfg.notify(alert{
 					Event: "ops_failed", Verdict: "failed",
@@ -270,7 +280,7 @@ func (s *server) handleOps(w http.ResponseWriter, r *http.Request, action string
 			exit = -1
 		}
 	}
-	s.cfg.opsAudit(rid, source, fp, alias, action, params, exit, ms)
+	s.cfg.opsAudit(rid, source, fp, alias, action, params, exit, ms, out.String()+errOut.String())
 
 	// Cap output: a runaway unit must not blow the response (or the log).
 	output := out.String() + errOut.String()

@@ -30,26 +30,27 @@ func opsTestConfig(t *testing.T, tokens map[string]tokenScope, binds map[string]
 	return cfg
 }
 
-// fakeSSH creates a fake ssh binary that records argv and prints a result.
-// It returns (path to binary, path to argv log); tests inject it via
-// cfg.OpsSSHPath so no real SSH connection is made.
-func fakeSSH(t *testing.T) (string, string) {
+// fakeSSH creates a fake ssh binary whose stdout carries an "ARGV:<args>"
+// line; the handler captures stdout into its audit record, so tests assert
+// against cfg.AuditLog and no shared log file exists.
+func fakeSSH(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	log := filepath.Join(dir, "ssh-argv.log")
 	var bin string
 	var script string
+	// Everything goes to stdout: the handler captures it into the audit
+	// record, so no shared log file and no concurrent-append weirdness.
 	if runtime.GOOS == "windows" {
 		bin = filepath.Join(dir, "fake-ssh.bat")
-		script = "@echo off\r\necho %* >> \"" + log + "\"\r\necho fake journal output\r\nexit /b 0\r\n"
+		script = "@echo off\r\necho ARGV:%*\r\necho fake journal output\r\nexit /b 0\r\n"
 	} else {
 		bin = filepath.Join(dir, "fake-ssh")
-		script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\necho fake journal output\nexit 0\n"
+		script = "#!/bin/sh\necho \"ARGV:$*\"\necho fake journal output\nexit 0\n"
 	}
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return bin, log
+	return bin
 }
 
 func opsPost(t *testing.T, p *httptest.Server, tok, body string) *http.Response {
@@ -63,8 +64,7 @@ func TestOpsScopeIsolation(t *testing.T) {
 	cfg := opsTestConfig(t, map[string]tokenScope{
 		"opstok": scopeOPS, "rwtok": scopeRW, "rotok": scopeRO,
 	}, nil)
-	sshBin, _ := fakeSSH(t)
-	cfg.OpsSSHPath = sshBin
+	cfg.OpsSSHPath = fakeSSH(t)
 	p := newTestProxy(t, cfg)
 	body := `{"host":"sh","lines":5,"service":"sing-box"}`
 
@@ -89,8 +89,7 @@ func TestOpsScopeIsolation(t *testing.T) {
 func TestOpsHostBindingAndValidation(t *testing.T) {
 	cfg := opsTestConfig(t, map[string]tokenScope{"opstok": scopeOPS},
 		map[string]string{hashToken("opstok"): "sh"})
-	sshBin, _ := fakeSSH(t)
-	cfg.OpsSSHPath = sshBin
+	cfg.OpsSSHPath = fakeSSH(t)
 	p := newTestProxy(t, cfg)
 
 	cases := []struct {
@@ -121,9 +120,8 @@ func TestOpsHostBindingAndValidation(t *testing.T) {
 }
 
 func TestOpsBuildsSafeSSHArgvAndLogs(t *testing.T) {
-	sshBin, log := fakeSSH(t)
 	cfg := opsTestConfig(t, map[string]tokenScope{"opstok": scopeOPS}, nil)
-	cfg.OpsSSHPath = sshBin
+	cfg.OpsSSHPath = fakeSSH(t)
 	// Source registration so the log carries the app identity.
 	sf := filepath.Join(t.TempDir(), "sources.txt")
 	os.WriteFile(sf, []byte(hashToken("opstok")+" personal-agent iPhone\n"), 0o600)
@@ -147,8 +145,8 @@ func TestOpsBuildsSafeSSHArgvAndLogs(t *testing.T) {
 		t.Errorf("unexpected response: %+v", got)
 	}
 
-	argvBytes, _ := os.ReadFile(log)
-	argv := string(argvBytes)
+	auditBytes, _ := os.ReadFile(cfg.AuditLog)
+	argv := string(auditBytes)
 	if !strings.Contains(argv, "-i /fake/ops_key") || !strings.Contains(argv, "root@1.2.3.4") {
 		t.Errorf("argv missing key/target: %q", argv)
 	}
@@ -229,10 +227,26 @@ func TestOpsTokenParsingWithHostBinding(t *testing.T) {
 	}
 }
 
+// waitPayload polls the fake-ssh argv log until substr is recorded. The
+// log is append-shared across background goroutines; on Windows concurrent
+// cmd redirects to the same file can drop lines, so callers serialize:
+// fire one 202, wait for its payload, then fire the next.
+func waitPayload(t *testing.T, log, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(log); err == nil && strings.Contains(string(b), substr) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	b, _ := os.ReadFile(log)
+	t.Fatalf("payload %q not recorded within 5s\nlog: %q", substr, string(b))
+}
+
 func TestOpsDeployAndRestart(t *testing.T) {
-	sshBin, log := fakeSSH(t)
 	cfg := opsTestConfig(t, map[string]tokenScope{"opstok": scopeOPS}, nil)
-	cfg.OpsSSHPath = sshBin
+	cfg.OpsSSHPath = fakeSSH(t)
 	p := newTestProxy(t, cfg)
 	post := func(path, body string) *http.Response {
 		return doReq(t, http.MethodPost, p.URL+path,
@@ -263,26 +277,23 @@ func TestOpsDeployAndRestart(t *testing.T) {
 	if resp := post("/ops/restart", `{"host":"sh","service":"agent-proxy"}`); resp.StatusCode != http.StatusAccepted {
 		t.Errorf("restart: status = %d, want 202", resp.StatusCode)
 	}
-	// The deploy/restart ssh calls run in background goroutines; poll until
-	// both payloads are recorded (fake ssh appends, so everything is there).
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		argvBytes, err := os.ReadFile(log)
-		if err == nil && strings.Contains(string(argvBytes), "deploy main") && strings.Contains(string(argvBytes), "restart agent-proxy") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("fake ssh did not record both payloads within 5s: %v", err)
-		}
-		time.Sleep(100 * time.Millisecond)
+	// Serialize the background ssh calls: fire one 202, wait for its
+	// payload in the audit record, then fire the next.
+	waitPayload(t, cfg.AuditLog, "deploy main")
+	waitPayload(t, cfg.AuditLog, "deploy "+strings.Repeat("a", 40))
+
+	// restart is also fire-and-forget (it restarts the answering process).
+	if resp := post("/ops/restart", `{"host":"sh","service":"agent-proxy"}`); resp.StatusCode != http.StatusAccepted {
+		t.Errorf("restart: status = %d, want 202", resp.StatusCode)
 	}
+	waitPayload(t, cfg.AuditLog, "restart agent-proxy")
 
 	// Payloads reach the fake ssh with positional args and no shell.
-	argvBytes, err := os.ReadFile(log)
+	auditBytes, err := os.ReadFile(cfg.AuditLog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv := string(argvBytes)
+	argv := string(auditBytes)
 	if !strings.Contains(argv, "deploy main") || !strings.Contains(argv, "restart agent-proxy") {
 		t.Errorf("payload wrong: %q", argv)
 	}
