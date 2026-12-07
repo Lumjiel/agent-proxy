@@ -12,9 +12,54 @@ import (
 )
 
 const (
-	scopeRO tokenScope = "ro" // read-only: /read /batch-read /manifest, GET /proxy, git fetch
-	scopeRW tokenScope = "rw" // read-write: everything, git push included
+	scopeRO  tokenScope = "ro"  // read-only: /read /batch-read /manifest, GET /proxy, git fetch
+	scopeRW  tokenScope = "rw"  // read-write: everything, git push included
+	scopeOPS tokenScope = "ops" // server ops only: /ops/*, nothing else
 )
+
+// bearerToken extracts a token for the scope-isolation pre-check without
+// recording failures. Mirrors authenticateHash's extraction order.
+func bearerToken(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	if u, p, ok := r.BasicAuth(); ok {
+		if p != "" {
+			return p
+		}
+		return u
+	}
+	return r.URL.Query().Get("token")
+}
+
+// scopeIsolation keeps the two credential classes apart: an ops token
+// cannot call any repo/file endpoint, and a normal token cannot call /ops.
+// Implemented as middleware so no individual handler has to remember it.
+func scopeIsolation(s *server, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isOps := strings.HasPrefix(r.URL.Path, "/ops/")
+		if r.URL.Path == "/health" || r.URL.Path == "/about" || r.URL.Path == "/manifest" {
+			next.ServeHTTP(w, r) // self-describing endpoints are open
+			return
+		}
+		// Look up scope without the side effects of authenticateHash (which
+		// counts auth failures) — the real handler does that once, properly.
+		token := bearerToken(r)
+		if token != "" {
+			if scope, found := s.cfg.tokenScopeOf(token); found {
+				if isOps && scope != scopeOPS {
+					writeScopeErr(w, newRequestID(), scope, "server ops needs an ops-scoped token")
+					return
+				}
+				if !isOps && scope == scopeOPS {
+					writeScopeErr(w, newRequestID(), scope, "an ops token can only call /ops/* endpoints")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func newRequestID() string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))

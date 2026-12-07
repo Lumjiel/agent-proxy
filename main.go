@@ -101,6 +101,8 @@ func main() {
 func newHandler(s *server) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/ops/logs", s.handleOpsLogs)
+	mux.HandleFunc("/ops/test", s.handleOpsTest)
 	mux.HandleFunc("/git/", s.handleGit)
 	mux.HandleFunc("/about", s.handleAbout)
 	mux.HandleFunc("/manifest", s.handleManifest)
@@ -119,7 +121,7 @@ func newHandler(s *server) http.Handler {
 	// context so each call can pick its upstream route (round 4).
 	// idemMiddleware makes a retried /commit or /append replay the first
 	// answer instead of writing twice.
-	return apiVersionHeader(proxyModeMiddleware(idemMiddleware(newIdemStore(), mux)))
+	return apiVersionHeader(scopeIsolation(s, proxyModeMiddleware(idemMiddleware(newIdemStore(), mux))))
 }
 
 // listener returns the systemd-passed socket when socket activation is in
