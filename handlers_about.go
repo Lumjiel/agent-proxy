@@ -71,10 +71,15 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		},
 
 		"server_ops": map[string]interface{}{
-			"note":         "ops-scoped tokens only; the server forces a fixed script via SSH command=, so only logs/test are possible",
-			"endpoints":    "POST /ops/logs {host,lines,service} / POST /ops/test {host,service}",
+			"note": "each ops token is bound to ONE host (use the token issued for that alias); ops tokens cannot call repo endpoints and repo tokens cannot call /ops",
+			"endpoints": []map[string]string{
+				{"call": "POST /ops/logs", "body": `{"host":"<alias>","lines":1-500,"service":"<unit>"}`, "returns": "200 with journalctl tail"},
+				{"call": "POST /ops/test", "body": `{"host":"<alias>","service":"<unit>"}`, "returns": "200 with is-active + MainPID"},
+				{"call": "POST /ops/restart", "body": `{"host":"<alias>","service":"<unit>"}`, "returns": "202 accepted; the restart happens in the background"},
+				{"call": "POST /ops/deploy", "body": `{"host":"nj-1","ref":"<40-hex sha or main>"}`, "returns": "202 accepted; then poll GET /health — the version field becomes the deployed sha; the server only deploys merged, CI-tested commits and rolls back automatically if the build or health check fails"},
+			},
 			"host_aliases": s.cfg.opsHostNames(),
-			"how_to_read":  "every response carries request_id; the proxy and the target both log that id for correlation",
+			"how_to_read":  "every response carries request_id; the proxy and the target both log that id for correlation — grep it on both sides to audit an action",
 		},
 
 		"iron_rules": []string{
