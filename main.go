@@ -22,6 +22,10 @@
 //   UPSTREAM_TIMEOUT_SEC  default 30
 //   ALERT_WEBHOOK_URL optional: pushes, rejected-token bursts and a refused
 //                    upstream credential are posted here (see README.md)
+//   SESSION_SECRET   required: HMAC key that signs the session ids minted by
+//                    POST /session (issue #53). The server refuses to start
+//                    without it.
+//   SESSION_TTL_HOURS  session lifetime, default 24
 //   (the full list, incl. TLS/retry/proxy/alert settings, is in README.md)
 //
 // Generate a token hash:  echo -n "your-token" | sha256sum
@@ -101,6 +105,7 @@ func main() {
 func newHandler(s *server) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/session", s.handleSession)
 	mux.HandleFunc("/ops/logs", s.handleOpsLogs)
 	mux.HandleFunc("/ops/test", s.handleOpsTest)
 	mux.HandleFunc("/ops/restart", s.handleOpsRestart)
@@ -123,7 +128,9 @@ func newHandler(s *server) http.Handler {
 	// context so each call can pick its upstream route (round 4).
 	// idemMiddleware makes a retried /commit or /append replay the first
 	// answer instead of writing twice.
-	return apiVersionHeader(scopeIsolation(s, proxyModeMiddleware(idemMiddleware(newIdemStore(), mux))))
+	// sessionMiddleware resolves X-Agent-Session (issue #53) so stamping and
+	// audit can name the session; it never refuses a call.
+	return apiVersionHeader(scopeIsolation(s, sessionMiddleware(s, proxyModeMiddleware(idemMiddleware(newIdemStore(), mux)))))
 }
 
 // listener returns the systemd-passed socket when socket activation is in

@@ -16,18 +16,24 @@ import (
 // Auth: accepts any valid token (ro or rw). No token values are ever returned.
 func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
-	fp, scope, ok := s.authenticate(r)
+	fp, hash, scope, ok := s.authenticateHash(r)
 	if !ok {
 		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	s.cfg.audit(rid, fp, "-", "GET", "/about", 200, "")
+	si := sessionFrom(r.Context())
 
 	body := map[string]interface{}{
 		"service":      "agent-proxy",
 		"what_it_is":   "A self-hosted credential broker. The agent never sees real GitHub/Gitee tokens: it sends only this server's token, the server injects the real token and forwards. Read /manifest for full parameter schemas.",
 		"version_hint": "capabilities are self-describing — trust GET /manifest over any cached doc; new endpoints appear there first",
+
+		// Who the caller is, answered by the server rather than guessed
+		// (issue #53; this is also #50 A1): branch names, trailers and the
+		// "someone other than me approved this" rule all need it.
+		"you": s.youBlock(hash, scope, si),
 
 		"connection": map[string]interface{}{
 			"auth_header": "Authorization: Bearer <token> (preferred)",
@@ -56,6 +62,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 				"issue_line":     "issue bodies you create get \"> source: <app> · device: <device>\" written on their first line by the server, over whatever you wrote there",
 				"issue_label":    "the server adds a source:<app> label to issues you create",
 				"comment_line":   "issue comments you create get the same first-line stamp — that is what makes an approval attributable; a comment without a source line does not count as an approval",
+				"session":        "a session id is minted by POST /session and signed by the server; it is appended to the source line as '· session: <id>' and written into commit trailers as Source-Session. It proves which session, never which model",
 				"approval":       "to approve a change, another app comments \"verdict: approved\" plus what it verified on the issue; you cannot approve your own app's change, and \"verdict: changes-requested\" or a hold label refuses it",
 				"commit_trailer": "soft convention: end commit messages with \"Source-App: <app>\" — the server does not rewrite commits, so write it yourself",
 			},
@@ -105,6 +112,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		"endpoints": map[string]string{
 			"git (primary)":    "clone/fetch/pull/push a whole repository with plain git — see the git block above",
 			"GET /about":       "this document — call once at session start; no long prompt needed in memory",
+			"POST /session":    "mint a session for yourself (send the returned id as " + sessionHeader + " on every call) — see the you block above",
 			"GET /manifest":    "full endpoint + parameter schemas when you need exact field names",
 			"GET /read":        "read one file as plaintext (server decodes base64). ?sha=1 returns the real sha for optimistic locking. Default raw on GitHub is leaner but returns empty sha.",
 			"POST /commit":     "whole-file write; pass expected_sha from /read?sha=1 for conflict-safe update (409 on mismatch); registered tokens get Source-App/Source-Device/Issue trailers written by the server (send issue=\"37\")",
@@ -165,4 +173,28 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, body)
+}
+
+// youBlock answers "who am I" from what the server resolved, never from what
+// the caller claims. An unregistered token has no app, and that is said
+// plainly instead of being papered over.
+func (s *server) youBlock(hash string, scope tokenScope, si sessionInfo) map[string]interface{} {
+	out := map[string]interface{}{
+		"scope":         string(scope),
+		"session":       si.sessionOrEmpty(),
+		"session_state": si.State,
+		"how_to_mint":   "POST /session, then send the returned session_id as " + sessionHeader + " on every call",
+		"note":          "the app and device come from the token, so they are the same in every session of yours; a session only separates one conversation from the next",
+	}
+	src, registered := s.cfg.sourceForRequest(hash)
+	if !registered {
+		out["app"] = ""
+		out["registered"] = false
+		out["hint"] = "this token has no registered source: you cannot create issues or pull requests, and you cannot mint a session. Ask the operator to add \"<sha256-hex> <app> [device]\" to the token sources file."
+		return out
+	}
+	out["app"] = src.App
+	out["device"] = src.Device
+	out["registered"] = true
+	return out
 }

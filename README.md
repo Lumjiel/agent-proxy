@@ -302,6 +302,8 @@ git 通道（开发机实测，公开仓库，2026-12-06；**服务器上的速�
 | `GITEE_USERNAME` | Gitee git 鉴权用的用户名；不填则用令牌查一次账户名并缓存 | 自动查询 |
 | `LISTEN_ADDR` | 监听地址 | `:8080` |
 | `AUDIT_LOG` | 审计日志路径 | `./audit.log` |
+| `SESSION_SECRET` | 会话标识（`POST /session`）的 HMAC 签名密钥。**必填：没设就拒绝启动**，避免服务看起来正常但每次调用都丢掉会话归属 | — |
+| `SESSION_TTL_HOURS` | 会话有效期（1–2160） | `24` |
 | `MAX_BODY_MB` | 文件类接口的请求体和单文件上限（超过返回 413，提示改用 git） | `10` |
 | `UPSTREAM_TIMEOUT_SEC` | 上游超时（git 通道不受它约束，pack 文件按需流式传输） | `30` |
 | `UPSTREAM_GITHUB_PROXY` | 仅 GitHub 走的 HTTP 代理（直连慢时实测 35 倍提速） | 直连 |

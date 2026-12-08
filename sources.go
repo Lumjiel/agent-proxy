@@ -22,22 +22,29 @@ var sourceAppRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 // sourceIdentity is who is behind a token. The device part is free-form text
 // the operator wrote at registration time; it is cleaned before it reaches
-// any log or alert.
+// any log or alert. Session is filled per request from the verified
+// X-Agent-Session (issue #53) and is empty when there is none.
 type sourceIdentity struct {
-	App    string
-	Device string
+	App     string
+	Device  string
+	Session string
 }
 
 // label returns the issue label for this source: "source:<app>".
 func (s sourceIdentity) label() string { return "source:" + s.App }
 
 // line renders the first-line attribution block for an issue body:
-// "> source: claude-code-ios · device: iPhone 17 Pro / iOS 26.1".
+// "> source: claude-code-ios · device: iPhone 17 Pro / iOS 26.1". A verified
+// session is appended as "· session: 7f3a91bc".
 func (s sourceIdentity) line() string {
-	if s.Device == "" {
-		return "> source: " + s.App
+	out := "> source: " + s.App
+	if s.Device != "" {
+		out += " · device: " + s.Device
 	}
-	return "> source: " + s.App + " · device: " + s.Device
+	if s.Session != "" {
+		out += " · session: " + s.Session
+	}
+	return out
 }
 
 // loadSources reads TOKEN_SOURCES_FILE. The file is optional: an absent file
@@ -331,7 +338,7 @@ func stampCommentSource(body interface{}, src sourceIdentity) {
 // strips whatever the caller claimed first — the same rule issue bodies use.
 
 // trailerLineRe matches an attribution line a client may have written.
-var trailerLineRe = regexp.MustCompile(`^(Source-App|Source-Device|Issue):`)
+var trailerLineRe = regexp.MustCompile(`^(Source-App|Source-Device|Source-Session|Issue):`)
 
 // issueRefRe accepts "28" and "#28"; anything else is a caller error.
 var issueRefRe = regexp.MustCompile(`^#?([0-9]+)$`)
@@ -380,6 +387,11 @@ func stampCommitMessage(msg string, src sourceIdentity, issue string) string {
 	if src.Device != "" {
 		b.WriteString("Source-Device: ")
 		b.WriteString(src.Device)
+		b.WriteString("\n")
+	}
+	if src.Session != "" {
+		b.WriteString("Source-Session: ")
+		b.WriteString(src.Session)
 		b.WriteString("\n")
 	}
 	if issue != "" {

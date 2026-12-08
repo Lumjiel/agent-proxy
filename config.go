@@ -54,6 +54,11 @@ type config struct {
 	SourceFile string
 	sources    *sourcesLookup
 
+	// Sessions (issue #53): the HMAC key that signs a session id, and how long
+	// one stays valid. No secret means no sessions — see loadConfig.
+	SessionSecret string
+	SessionTTL    time.Duration
+
 	// Server ops (issue #31): ops-scoped tokens may be bound to one host.
 	OpsHostsFile string
 	opsHosts     map[string]opsHost // alias -> target
@@ -153,6 +158,22 @@ func loadConfig() (*config, error) {
 		return nil, fmt.Errorf("open audit log: %w", err)
 	}
 
+	// Sessions (issue #53) are signed, so they need a key. Refusing to start
+	// without one is deliberate: a server that silently ran without sessions
+	// would look healthy while every call lost its session attribution.
+	sessionSecret := strings.TrimSpace(os.Getenv("SESSION_SECRET"))
+	if sessionSecret == "" {
+		return nil, errors.New("SESSION_SECRET is not set: sessions (POST /session) need a signing key; set it to a long random string")
+	}
+	sessionTTL := 24 * time.Hour
+	if v := strings.TrimSpace(os.Getenv("SESSION_TTL_HOURS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 || n > 24*90 {
+			return nil, fmt.Errorf("invalid SESSION_TTL_HOURS: %q", v)
+		}
+		sessionTTL = time.Duration(n) * time.Hour
+	}
+
 	// Optional upstream proxy for GitHub only (2026-12-05 round 3: the
 	// server's direct international link to GitHub measured 27KB/s while the
 	// local sing-box proxy delivered 929KB/s — 35x). Gitee stays direct: it
@@ -219,6 +240,8 @@ func loadConfig() (*config, error) {
 		TokenFile:     strings.TrimSpace(os.Getenv("TOKEN_HASH_FILE")),
 		TokenHashes:   strings.TrimSpace(os.Getenv("PROXY_TOKEN_HASHES")),
 		SourceFile:    envOr("TOKEN_SOURCES_FILE", "./token_sources.txt"),
+		SessionSecret: sessionSecret,
+		SessionTTL:    sessionTTL,
 		OpsHostsFile:  envOr("OPS_HOSTS_FILE", "./ops_hosts.txt"),
 		OpsTokensFile: envOr("OPS_TOKENS_FILE", "./ops_tokens.txt"),
 		OpsKeyPath:    envOr("OPS_KEY_FILE", "./ops_key"),
