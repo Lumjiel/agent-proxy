@@ -22,7 +22,7 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | **1 代码空间** | 我怎么写代码 | ✅ 完成可用，冻结 | 本文「它怎么解决」「端点全景」 |
 | **2 服务器空间** | 我怎么操作机器 | 🟡 旧二进制四动作在线；**新二进制第 2 层已实现并本地验证**：`POST /ops/exec`、机器→角色表、独立端口、IP 白名单、限速告警 | [`docs/layer2-ops.md`](docs/layer2-ops.md) |
 | **3 协作体验** | 我怎么和别人协作 | 🟡 **新二进制第 3 层已实现并本地验证**：`/state` 键值记忆（shared / app 作用域、`expected_rev`、归档不删除）、`POST /claim` 原子认领、服务端自动追加的五类客观事件（其中 `state_written` 已端到端生效，其余等第 1 层接入） | [`docs/layer3-collab.md`](docs/layer3-collab.md) |
-| **4 记忆与知识** | 我怎么记住并传承 | 🟡 `/state` 基础设施已上线；记忆可视化待做（网页端切入点） | 本文「会话与 APP 状态」「网页端（预留）」 |
+| **4 记忆与知识** | 我怎么记住并传承 | ⬜ **设计稿已定、尚未实现**（issue #63）：`GET /recall` 字面检索、`shared/knowledge/` 只能追加、读时 `stale`；存储沿用新二进制的 `/state` | [`docs/layer4-memory.md`](docs/layer4-memory.md) |
 | **5 任务编排** | 我怎么干完活 | ⬜ 未来 | — |
 | **6 观测与自愈** | 我怎么知道自己干对了 | 🟡 种子：`status.py`、deploy 自回滚、双侧日志、告警 | 本文「告警」 |
 | **网页端（横切）** | 人怎么看见和管理 | ⬜ 接口已预留设计 | `docs/layered-architecture.md` 第五节 |
