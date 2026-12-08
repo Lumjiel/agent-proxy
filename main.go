@@ -26,6 +26,7 @@
 //                    POST /session (issue #53). The server refuses to start
 //                    without it.
 //   SESSION_TTL_HOURS  session lifetime, default 24
+//   STATE_DIR        where /state keeps per-app and shared values, default ./state
 //   (the full list, incl. TLS/retry/proxy/alert settings, is in README.md)
 //
 // Generate a token hash:  echo -n "your-token" | sha256sum
@@ -106,6 +107,7 @@ func newHandler(s *server) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/session", s.handleSession)
+	mux.HandleFunc("/state", s.handleState)
 	mux.HandleFunc("/ops/logs", s.handleOpsLogs)
 	mux.HandleFunc("/ops/test", s.handleOpsTest)
 	mux.HandleFunc("/ops/restart", s.handleOpsRestart)

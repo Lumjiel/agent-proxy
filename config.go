@@ -59,6 +59,13 @@ type config struct {
 	SessionSecret string
 	SessionTTL    time.Duration
 
+	// Per-app state (issue #53, P2): where the values live on disk, and the
+	// lazily built store. Built on first /state call so a config assembled by
+	// hand in a test needs no extra wiring.
+	StateDir string
+	state    *stateStore
+	stateMu  sync.Mutex
+
 	// Server ops (issue #31): ops-scoped tokens may be bound to one host.
 	OpsHostsFile string
 	opsHosts     map[string]opsHost // alias -> target
@@ -242,6 +249,7 @@ func loadConfig() (*config, error) {
 		SourceFile:    envOr("TOKEN_SOURCES_FILE", "./token_sources.txt"),
 		SessionSecret: sessionSecret,
 		SessionTTL:    sessionTTL,
+		StateDir:      envOr("STATE_DIR", "./state"),
 		OpsHostsFile:  envOr("OPS_HOSTS_FILE", "./ops_hosts.txt"),
 		OpsTokensFile: envOr("OPS_TOKENS_FILE", "./ops_tokens.txt"),
 		OpsKeyPath:    envOr("OPS_KEY_FILE", "./ops_key"),

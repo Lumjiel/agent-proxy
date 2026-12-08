@@ -82,6 +82,19 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"registered_apps": s.cfg.registeredApps(),
 		},
 
+		// Server-side memory (issue #53, P2): what an app keeps across its own
+		// sessions, and what apps hand to each other.
+		"state": map[string]interface{}{
+			"what":    "small key/value memory kept by this server, so a new session of yours does not start from nothing",
+			"scopes":  map[string]string{"app:<your app>": "private to you — no other app can read or write it", "shared": "every registered app may read and write; each write records which app and session made it"},
+			"default": "scope defaults to app:<your app> when you leave it out",
+			"calls":   []string{"GET /state?key=<k> — one value (scope optional)", "GET /state?prefix=<p> — key list with rev/bytes/updated_by, no values", "PUT /state {\"key\",\"value\", \"expected_rev\"?} — replace a value", "POST /state {\"key\",\"entry\"} — append to an array value (creates it if absent)", "DELETE /state?key=<k> — archive it; nothing is ever hard-deleted"},
+			"locking": "every write bumps rev; pass expected_rev (0 = must not exist) and a stale value gets 409 with current_rev instead of overwriting another session's work",
+			"limits":  fmt.Sprintf("value <= %d KiB, key 1-200 chars of [A-Za-z0-9._/-] with no dot-prefixed segment, <= %d keys and <= %d MiB per scope; oversized value = 413, scope full = 507", stateValueMaxBytes/1024, stateScopeMaxKeys, stateScopeMaxBytes/(1024*1024)),
+			"honest":  "state is not a replacement for the memory repo: long text, skills and journals belong in git. Never store secrets, tokens or keys here — values are readable by whoever holds your token",
+			"trace":   "the audit log records scope, key, bytes and status, never the value",
+		},
+
 		"server_ops": map[string]interface{}{
 			"note": "each ops token is bound to ONE host (use the token issued for that alias); ops tokens cannot call repo endpoints and repo tokens cannot call /ops",
 			"endpoints": []map[string]string{
@@ -116,6 +129,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"git (primary)":    "clone/fetch/pull/push a whole repository with plain git — see the git block above",
 			"GET /about":       "this document — call once at session start; no long prompt needed in memory",
 			"POST /session":    "mint a session for yourself (send the returned id as " + sessionHeader + " on every call) — see the you block above",
+			"/state":           "server-side memory that survives your sessions: GET one key or list a prefix, PUT a value (optionally with expected_rev), POST appends to an array, DELETE archives. Scopes: app:<your app> (private) and shared (every app, each write attributed) — see the state block",
 			"GET /manifest":    "full endpoint + parameter schemas when you need exact field names",
 			"GET /read":        "read one file as plaintext (server decodes base64). ?sha=1 returns the real sha for optimistic locking. Default raw on GitHub is leaner but returns empty sha.",
 			"POST /commit":     "whole-file write; pass expected_sha from /read?sha=1 for conflict-safe update (409 on mismatch); registered tokens get Source-App/Source-Device/Issue trailers written by the server (send issue=\"37\")",
