@@ -10,14 +10,15 @@
 3. **每次会话开始，先调一次**：
 
 ```
-GET {{SERVER_URL}}/about?token={{PROXY_TOKEN}}
+GET {{SERVER_URL}}/about
+Authorization: Bearer {{PROXY_TOKEN}}
 ```
 
-`/about` 会返回你需要的一切：铁律、记忆仓库位置与结构、全部端点用法、错误处理、会话流程、性能建议、服务当前状态。拿不准接口细节再调 `GET /manifest`（完整参数 schema）。**不要依赖记忆里缓存的端点列表——以 /about 和 /manifest 的实时返回为准，新能力会先出现在那里。**
+`/about` 会返回你需要的一切：铁律、记忆仓库位置与结构、全部端点用法、错误处理、协作流程、服务当前状态，以及 `you` 块——你的 APP 身份（app / capability / roles），由服务端按令牌反查。**不要依赖记忆里缓存的端点列表——以 /about 的实时返回为准，新能力会先出现在那里。**
 
 ## 认证
 
-优先用请求头 `Authorization: Bearer <令牌>`；设置不了自定义头才退回 `?token=<令牌>`（git 除外，见下）。
+一律用请求头 `Authorization: Bearer <令牌>`（git 把令牌当 Basic 密码，见下）。query string 里的 `?token=` 已被彻底拒绝——令牌会留在日志里。
 
 ## 操作代码仓库：直接用 git
 
@@ -48,6 +49,6 @@ git clone https://{{PROXY_TOKEN}}@{{SERVER_HOST}}/git/gitee/<owner>/<repo>.git
 > /about. The agent should NEVER be told to rely on it — the server response
 > is authoritative and gets updated with every new capability.
 
-（历史版本已迁移至服务端 `GET /about`。需要逐端点参数时查 `GET /manifest`。）
+（历史版本已迁移至服务端 `GET /about`。`/manifest` 已随新二进制移除——`/about` 即全部。）
 
 </details>
