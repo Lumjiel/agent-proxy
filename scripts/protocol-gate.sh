@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# protocol-gate.sh — the merge gate for the collaboration protocol (issue #37).
+# protocol-gate.sh — the traceability gate for the collaboration protocol
+# (issue #37; the approval step was removed in issue #56).
 #
 #   REPO=owner/repo GITHUB_TOKEN=... ./scripts/protocol-gate.sh <base-sha> <head-sha>
 #
-# Every commit the PR adds must satisfy three things, or the gate fails with a
+# Every commit the PR adds must satisfy two things, or the gate fails with a
 # message that says which commit broke which rule:
 #
 #   1. the message ends with a `Source-App: <app>` trailer, <app> shaped like
 #      `claude-code-ios` (lowercase words, single hyphens);
 #   2. it carries an `Issue: #<n>` trailer, and that issue is labelled
-#      `source:<app>` for the same app;
-#   3. that issue is approved. Approval is either the operator's `approved`
-#      label, or a comment the server stamped with a source line whose app is
-#      NOT the commit's app and whose body carries `verdict: approved` (issue
-#      #51: agents approve each other, the operator does not have to be in the
-#      loop). A `hold` label or any `verdict: changes-requested` comment
-#      refuses the change.
+#      `source:<app>` for the same app.
+#
+# There is no approval step any more: an agent opens the issue, branches, opens
+# the PR and merges it. What the gate protects is traceability — every change
+# traces back to an app and an issue — plus one operator brake: an issue
+# labelled `hold` refuses everything.
 #
 # Only commits in <base>..<head> are inspected: history is never rewritten or
 # backfilled (#30 §6). Merge commits are skipped; their content was already
 # checked on the branch that produced them.
 #
-# Runs locally too: with GITHUB_TOKEN unset it skips the label and approval
-# lookups and says so, so the trailer half can be checked before pushing.
+# Runs locally too: with GITHUB_TOKEN unset it skips the label lookups and
+# says so, so the trailer half can be checked before pushing.
 set -euo pipefail
 
 base="${1:?usage: protocol-gate.sh <base-sha> <head-sha>}"
@@ -33,11 +33,10 @@ api="${GITHUB_API_URL:-https://api.github.com}"
 # appRe mirrors sourceAppRe in sources.go: what may become a source:<app> label.
 appRe='^[a-z0-9]+(-[a-z0-9]+)*$'
 
-# issue_facts prints what the gate needs to know about one issue, one fact per
-# line: `label:<name>` for every label, and `comment:<app>|<verdict>` for every
-# comment the server stamped. An unstamped comment is not attributable, so it
-# is skipped — that is what keeps an unregistered token from approving.
-issue_facts() { # $1 = issue number
+# issue_labels prints `label:<name>` for every label on one issue. That is all
+# the gate needs: attribution comes from the source:<app> label, and the
+# operator's brake is the hold label.
+issue_labels() { # $1 = issue number
   local n="$1"
   [ -n "${GITHUB_TOKEN:-}" ] || return 0
   python3 - "$api" "$repo" "$n" "${GITHUB_TOKEN}" <<'PY'
@@ -45,32 +44,17 @@ import json, sys, urllib.request
 
 api, repo, n, tok = sys.argv[1:5]
 
-
-def get(path):
-    req = urllib.request.Request(api + path, headers={
-        "Authorization": "Bearer " + tok,
-        "Accept": "application/vnd.github+json",
-    })
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
-
-
+req = urllib.request.Request(f"{api}/repos/{repo}/issues/{n}", headers={
+    "Authorization": "Bearer " + tok,
+    "Accept": "application/vnd.github+json",
+})
 try:
-    issue = get(f"/repos/{repo}/issues/{n}")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        issue = json.load(r)
 except Exception:
     sys.exit(1)  # unreadable issue: the caller reports it as missing
 for label in issue.get("labels", []):
     print("label:" + label["name"])
-for c in get(f"/repos/{repo}/issues/{n}/comments?per_page=100"):
-    lines = [x.strip() for x in (c.get("body") or "").splitlines()]
-    if not lines or not lines[0].startswith("> source:"):
-        continue
-    app = lines[0][len("> source:"):].split("·")[0].strip()
-    verdict = ""
-    for x in lines:
-        if x.lower().startswith("verdict:"):
-            verdict = x.split(":", 1)[1].strip().lower()
-    print(f"comment:{app}|{verdict}")
 PY
 }
 
@@ -114,15 +98,14 @@ while IFS= read -r sha; do
   fi
 
   if [ -z "${GITHUB_TOKEN:-}" ]; then
-    printf '· %s %s → %s, %s（未设 GITHUB_TOKEN，跳过标签与批准校验）\n' "$short" "$subject" "$app" "$issue"
+    printf '· %s %s → %s, %s（未设 GITHUB_TOKEN，跳过标签校验）\n' "$short" "$subject" "$app" "$issue"
     continue
   fi
-  if ! facts="$(issue_facts "$n")"; then
+  if ! facts="$(issue_labels "$n")"; then
     fail "$short" "issue #$n 读不到（不存在，或 API 调用失败）" "确认 Issue: #$n 指向本仓库一条真实 issue"
     continue
   fi
   labels="$(printf '%s\n' "$facts" | sed -n 's/^label://p')"
-  comments="$(printf '%s\n' "$facts" | sed -n 's/^comment://p')"
 
   if ! printf '%s\n' "$labels" | grep -qx "source:${app}"; then
     fail "$short" "issue #$n 没带 source:${app} 标签（它带的 source 标签：$(printf '%s\n' "$labels" | grep '^source:' | paste -sd, - || true)）" \
@@ -130,33 +113,11 @@ while IFS= read -r sha; do
     continue
   fi
   if printf '%s\n' "$labels" | grep -qx 'hold'; then
-    fail "$short" "issue #$n 带 hold 标签（人工否决）" \
-      "这是操作者的刹车：等 hold 被摘掉再推；要改方向就先在 issue 里谈清楚"
+    fail "$short" "issue #$n 带 hold 标签（操作者刹车）" \
+      "这是操作者唯一的合并刹车：等 hold 被摘掉再推；要改方向就先在 issue 里谈清楚"
     continue
   fi
-  blocker="$(printf '%s\n' "$comments" | awk -F'|' '$2=="changes-requested"{print $1; exit}')"
-  if [ -n "$blocker" ]; then
-    fail "$short" "issue #$n 被 $blocker 要求修改（verdict: changes-requested）" \
-      "按评论里写的问题改完，再让对方重发一条 'verdict: approved' 评论"
-    continue
-  fi
-  if printf '%s\n' "$labels" | grep -qx 'approved'; then
-    printf '· %s %s → %s, %s（操作者 approved 标签）✓\n' "$short" "$subject" "$app" "$issue"
-    continue
-  fi
-  approver="$(printf '%s\n' "$comments" | awk -F'|' -v a="$app" '$1!=a && $2=="approved"{print $1; exit}')"
-  if [ -z "$approver" ]; then
-    self="$(printf '%s\n' "$comments" | awk -F'|' -v a="$app" '$1==a && $2=="approved"{print $1; exit}')"
-    if [ -n "$self" ]; then
-      fail "$short" "issue #$n 只有作者自己（$app）的批准，不能自审自批" \
-        "让另一个 APP 在 issue #$n 下评论：'verdict: approved' 加验收依据（服务端会在首行盖上它的 source 行）"
-    else
-      fail "$short" "issue #$n 未获批（没有 approved 标签，也没有独立 reviewer 的批准评论）" \
-        "让另一个 APP 在 issue #$n 下评论 'verdict: approved' 加验收依据；或由操作者打 approved 标签"
-    fi
-    continue
-  fi
-  printf '· %s %s → %s, %s（%s 批准）✓\n' "$short" "$subject" "$app" "$issue" "$approver"
+  printf '· %s %s → %s, %s ✓\n' "$short" "$subject" "$app" "$issue"
 done < <(git rev-list --no-merges "${base}..${head}")
 
 if [ "$count" -eq 0 ]; then

@@ -35,7 +35,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 		// Who the caller is, answered by the server rather than guessed
 		// (issue #53; this is also #50 A1): branch names, trailers and the
-		// "someone other than me approved this" rule all need it.
+		// audit trail all need it.
 		"you": s.youBlock(hash, scope, si),
 
 		"connection": map[string]interface{}{
@@ -59,25 +59,25 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		// Collaboration protocol (issue #30): how multi-agent work is
 		// coordinated so every change is attributable to the app that made it.
 		"protocol": map[string]interface{}{
-			"summary": "Five steps: align in an issue -> work on agent/<app>/<issue>-<slug> -> pull request -> human merges -> everything traces back to your app. The server enforces the traceable parts.",
+			"summary": "Four steps: align in an issue -> work on agent/<app>/<issue>-<slug> -> pull request -> merge it yourself. Nobody approves anything (issue #56); what the server enforces is that everything traces back to your app.",
 			"your_source": map[string]string{
 				"meaning":        "the app identity this server resolved from YOUR token (you cannot claim one; the server knows which app you are)",
 				"issue_line":     "issue bodies you create get \"> source: <app> · device: <device>\" written on their first line by the server, over whatever you wrote there",
 				"issue_label":    "the server adds a source:<app> label to issues you create",
-				"comment_line":   "issue comments you create get the same first-line stamp — that is what makes an approval attributable; a comment without a source line does not count as an approval",
+				"comment_line":   "issue comments you create get the same first-line stamp, so every opinion on an issue can be attributed to an app afterwards",
 				"session":        "a session id is minted by POST /session and signed by the server; it is appended to the source line as '· session: <id>' and written into commit trailers as Source-Session. It proves which session, never which model",
-				"approval":       "to approve a change, another app comments \"verdict: approved\" plus what it verified on the issue; you cannot approve your own app's change, and \"verdict: changes-requested\" or a hold label refuses it",
+				"no_approval":    "there is no approval step: open the issue, branch, open the PR, merge it. The only thing that stops a merge is the operator's hold label on the issue",
 				"commit_trailer": "soft convention: end commit messages with \"Source-App: <app>\" — the server does not rewrite commits, so write it yourself",
 			},
 			"branch_naming":      "agent/<app>/<issue>-<slug>, e.g. agent/claude-code-ios/28-push-verdict",
 			"protected_branches": s.cfg.ProtectedBranches,
 			"protected_note":     "direct pushes to these refs are refused at the relay with a readable error; work on a feature branch and open a PR via /proxy",
-			"five_steps": []string{
-				"1. align: open an issue describing goal, scope and acceptance; wait for the operator's approval before writing code",
+			"four_steps": []string{
+				"1. align: open an issue describing goal, scope and acceptance — then go ahead, nobody has to approve it",
 				"2. execute: branch agent/<app>/<issue>-<slug>; all changes land there, never on a protected branch",
 				"3. PR: state source app/device, the issue it closes, files touched, how you verified locally, what you did not do",
-				"4. merge: the operator merges after CI; your direct pushes to protected branches are refused",
-				"5. trace: issues carry source:<app> labels; audit logs and push alerts record your app beside every action",
+				"4. merge: merge it yourself once CI is green (PUT /repos/<owner>/<repo>/pulls/<n>/merge); your direct pushes to protected branches are refused",
+				"trace: issues carry source:<app> labels; audit logs and push alerts record your app beside every action",
 			},
 			"registered_apps": s.cfg.registeredApps(),
 		},

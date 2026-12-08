@@ -123,7 +123,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 				},
 				"gitee_rewrite":   "paths /repos/{o}/{r}/issues/{n}[/comments] are auto-rewritten to owner-level /repos/{o}/issues/{n} with params.repo={r} (Gitee API quirk)",
 				"issue_gate":      "POST issue creation needs a source-registered token (see TOKEN_SOURCES_FILE in the operator docs): the server writes \"> source: <app> · device: <device>\" on the body's first line and adds the source:<app> label, overriding anything the client claimed; unregistered tokens get 403",
-				"comment_stamp":   "POST /repos/{o}/{r}/issues/{n}/comments gets the same first-line source stamp for registered tokens (Gitee: owner-level path after rewrite). An unregistered token's comment is forwarded unstamped — it is not an approval and the protocol gate ignores it",
+				"comment_stamp":   "POST /repos/{o}/{r}/issues/{n}/comments gets the same first-line source stamp for registered tokens (Gitee: owner-level path after rewrite). An unregistered token's comment is forwarded unstamped, so it cannot be attributed to an app afterwards",
 				"upstream_errors": "status preserved; body gets request_id + upstream_status injected (JSON) or wrapped (non-JSON)",
 				"use_for":         "everything that is not a file or a git operation: issues, pull requests, releases, actions, search",
 			},
