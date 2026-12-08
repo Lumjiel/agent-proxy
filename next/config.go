@@ -142,7 +142,7 @@ func loadConfig() (*config, error) {
 		return nil, err
 	}
 
-	return &config{
+	c := &config{
 		ListenAddr:     envOr("LISTEN_ADDR", defaultListen),
 		OpsListenAddr:  envOr("OPS_LISTEN_ADDR", defaultOpsListen),
 		TrustXFF:       envBool("TRUST_XFF", false),
@@ -161,7 +161,11 @@ func loadConfig() (*config, error) {
 		AuthFailWindow: time.Duration(authWindow) * time.Second,
 		AlertURL:       strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL")),
 		AlertCooldown:  time.Duration(alertCooldown) * time.Second,
-	}, nil
+	}
+	if err := c.layer1Init(); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // bootstrapAdmin returns the admin token's hash, and — only when it had to

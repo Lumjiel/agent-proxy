@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -67,6 +69,13 @@ func (s *server) mainRoutes() http.Handler {
 			s.requireIdentity(s.handleBatchRead)(w, r)
 		case "/proxy":
 			s.requireIdentity(s.handleProxy)(w, r)
+		case "/ops/exec":
+			// Also on the main listener: the ops listener (8081, loopback)
+			// is the hardened path, but this deployment fronts the proxy
+			// with one nginx server block, and machine authority is the
+			// role check inside the handler anyway. Loopback ops listener
+			// stays for a future ops.ap subdomain.
+			s.requireIdentity(s.handleOpsExec)(w, r)
 		default:
 			s.handleUnknown(w, r)
 		}
@@ -127,7 +136,7 @@ func (s *server) handleUnknown(w http.ResponseWriter, r *http.Request) {
 		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusNotFound, "unknown path")
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error":      "not implemented in this build",
-			"why":        "this build ships layers 0, 2, 3 and 4; layer 1 lands in a later build",
+			"why":        "this build covers layers 0-4; sessions were dropped by operator decision (identity ends at the app layer)",
 			"see":        "GET /about lists what exists today",
 			"request_id": rid,
 		})
@@ -219,19 +228,36 @@ func run() error {
 	mainSrv := &http.Server{Addr: cfg.ListenAddr, Handler: s.mainRoutes(), ReadHeaderTimeout: 10 * time.Second}
 	opsSrv := &http.Server{Addr: cfg.OpsListenAddr, Handler: s.opsRoutes(), ReadHeaderTimeout: 10 * time.Second}
 
+	// Socket activation: when systemd holds the main socket
+	// (agent-proxy.socket), LISTEN_FDS carries it as fd 3 and restarting the
+	// service never drops a connection. The ops socket has no activation unit
+	// and binds normally.
+	mainLn, mainAddr := mainListener(cfg.ListenAddr)
+	log.Printf("main listener: %s (%s)", mainAddr,
+		map[bool]string{true: "systemd socket activation", false: "direct bind"}[mainLn != nil])
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	errc := make(chan error, 2)
-	for _, srv := range []*http.Server{mainSrv, opsSrv} {
-		go func(srv *http.Server) {
-			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errc <- fmt.Errorf("%s: %w", srv.Addr, err)
-			}
-		}(srv)
-	}
+	errC := make(chan error, 2)
+	go func() {
+		var serveErr error
+		if mainLn != nil {
+			serveErr = mainSrv.Serve(mainLn)
+		} else {
+			serveErr = mainSrv.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errC <- fmt.Errorf("%s: %w", mainAddr, serveErr)
+		}
+	}()
+	go func() {
+		if err := opsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errC <- fmt.Errorf("%s: %w", cfg.OpsListenAddr, err)
+		}
+	}()
 
 	select {
-	case err := <-errc:
+	case err := <-errC:
 		return err
 	case <-stop:
 		log.Print("shutting down")
@@ -240,4 +266,18 @@ func run() error {
 		_ = opsSrv.Shutdown(ctx)
 		return mainSrv.Shutdown(ctx)
 	}
+}
+
+// mainListener returns the systemd-passed listener when LISTEN_FDS >= 1
+// (socket activation keeps restarts drop-free), else returns nil so the
+// caller binds the address itself.
+func mainListener(addr string) (net.Listener, string) {
+	n, _ := strconv.Atoi(os.Getenv("LISTEN_FDS"))
+	if n >= 1 {
+		f := os.NewFile(3, "systemd-main-socket")
+		if ln, err := net.FileListener(f); err == nil {
+			return ln, addr
+		}
+	}
+	return nil, addr
 }
