@@ -81,17 +81,16 @@
 
 **服务端强制的（你不用做、也做不了假）：**
 
-- 你创建的 issue 与 PR，正文第一行由服务端写入 `> source: <app> · device: <device>`（以服务端识别结果为准，你自己写的会被覆盖）；`source:<app>` 标签由服务端添加，伪造的标签会被剥掉。**未登记令牌建 issue / PR 直接 403。**
+- 你创建的 issue 与 PR，正文第一行由服务端写入 `> source: <app>`（以服务端按 token 反查的结果为准，你自己写的会被覆盖；设备/会话字段已随新系统移除——APP 就是全部身份）；`source:<app>` 标签由服务端添加。**未登记令牌建 issue / PR 直接 403。**
 - **你发的 issue 评论同样盖章**（首行 source 行），所以事后能看出每条意见是谁提的。
 - **`/commit` 与 `/append` 的 trailer 由服务端写**：用登记过的令牌写文件时，服务端在提交信息末尾补
 
   ```
   Source-App: claude-code-ios
-  Source-Device: iPhone 17 Pro / iOS 26.1
   Issue: #28
   ```
 
-  你自己在 message 里写的 `Source-App` / `Source-Device` / `Issue:` 行会先被剥掉再补（防冒充），与正文之间保留一个空行。关联 issue 只需把号放进请求体：`{"issue": "28"}`（`28` 与 `#28` 等价）。
+  你自己在 message 里写的 `Source-App` / `Source-Device` / `Source-Session` / `Issue:` 行会先被剥掉再补（防冒充），与正文之间保留一个空行。关联 issue 只需把号放进请求体：`{"issue": "28"}`（`28` 与 `#28` 等价）。
 - 每一次 git push、issue 创建、文件写入，审计日志都记录你的 app（按 token 指纹反查）。
 - push 告警、受保护分支拦截告警都带 `source_app` 字段。
 

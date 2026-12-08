@@ -201,6 +201,7 @@ POST /ui/token/revoke   吊销 Token
 3. ✅ 网页端从第 4 层记忆浏览器切入，`/ui/*` 接口在第 0 层实现时占位；
 4. ✅ 去人工环节：合并/部署/验证全由 Agent 自主，信任云端 Agent 的智慧；`hold` 仅留作紧急刹车。
 5. ✅ 确认去会话：身份到 APP 一层即止，`/session` 等随 `next/` 切换下线（对应 qoder 在 #59 的设计）。
+6. ✅ **切换完成**（2026-12-08 22:30，main=c8aebbc）：第 1 层移植进 `next/`（PR #64）后新二进制接管线上，0~4 层全部生效。切换要点：systemd socket activation 支持（零断连保持）、`layer1Init` 接线、`/ops/exec` 上主端口（角色检查即权威，ops listener 8081 保留 loopback）、Token 迁移为 registry 格式（qoder/lumjiel-workstation 各一行 rw + 三角色）、5 台 `agent-ops.sh` 更新带 exec 动作。线上终验：git 真机 clone/push、文件端点、/proxy 盖章 source:qoder、/state、/ops/exec 真机 EXEC-OK。
 
 **未拍板、实现前需补充确认的**：
 

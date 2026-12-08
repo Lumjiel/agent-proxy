@@ -18,13 +18,13 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 
 | 层 | 回答的问题 | 状态 | 详见 |
 |---|---|---|---|
-| **0 身份与信任** | 我是谁 | 🟡 旧二进制仍在线；**新二进制（`next/`）第 0 层已实现并本地验证**：一 APP 一 Token、无会话、无设备字段 | 本文「会话与 APP 状态」「多 Agent 协作协议」 |
+| **0 身份与信任** | 我是谁 | ✅ **已上线**（2026-12-08 切换）：一 APP 一 Token（`apps.registry`：capability + roles）、无会话、盖章行 `> source: <app>`、`/admin/token/*` 签发吊销 | 本文「身份与 APP 状态」「多 Agent 协作协议」 |
 | **1 代码空间** | 我怎么写代码 | ✅ 完成可用，冻结 | 本文「它怎么解决」「端点全景」 |
-| **2 服务器空间** | 我怎么操作机器 | 🟡 旧二进制四动作在线；**新二进制第 2 层已实现并本地验证**：`POST /ops/exec`、机器→角色表、独立端口、IP 白名单、限速告警 | [`docs/layer2-ops.md`](docs/layer2-ops.md) |
-| **3 协作体验** | 我怎么和别人协作 | 🟡 **新二进制第 3 层已实现并本地验证**：`/state` 键值记忆（shared / app 作用域、`expected_rev`、归档不删除）、`POST /claim` 原子认领、服务端自动追加的五类客观事件（其中 `state_written` 已端到端生效，其余等第 1 层接入） | [`docs/layer3-collab.md`](docs/layer3-collab.md) |
-| **4 记忆与知识** | 我怎么记住并传承 | 🟡 **新二进制第 4 层已实现并本地验证**：`GET /recall` 字面检索（只返 snippet）、`shared/knowledge/` 与项目 notes 只能追加、读时 `stale`、`/about` 的 `memory` 块；存储沿用 `/state` | [`docs/layer4-memory.md`](docs/layer4-memory.md) |
+| **2 服务器空间** | 我怎么操作机器 | ✅ **已上线**：`POST /ops/exec`（一次一条命令，无白名单，边界在目标机角色用户+sudo）、APP→roles→机器三段绑定、5 台机已按 proxy/deploy/sandbox 分权 | [`docs/layer2-ops.md`](docs/layer2-ops.md) |
+| **3 协作体验** | 我怎么和别人协作 | ✅ **已上线**：`/state`（shared / `app:<你>` 作用域、`expected_rev`、归档不删除）、`POST /claim` 原子认领、服务端自动追加客观事件（`state_written` 已端到端生效；`pr_merged` 等仓库事件的接缝已就绪，随事件接入端点启用） | [`docs/layer3-collab.md`](docs/layer3-collab.md) |
+| **4 记忆与知识** | 我怎么记住并传承 | ✅ **已上线**：`GET /recall` 字面检索（只返 snippet）、`shared/knowledge/` 与项目 notes 只能追加、读时 `stale`、`/about` 的 `memory` 块 | [`docs/layer4-memory.md`](docs/layer4-memory.md) |
 | **5 任务编排** | 我怎么干完活 | ⬜ 未来 | — |
-| **6 观测与自愈** | 我怎么知道自己干对了 | 🟡 种子：`status.py`、deploy 自回滚、双侧日志、告警 | 本文「告警」 |
+| **6 观测与自愈** | 我怎么知道自己干对了 | 🟡 种子：`status.py`、认证限速+告警、审计日志；旧版 deploy 自回滚随四动作下线，待新编排层重建 | 本文「告警」 |
 | **网页端（横切）** | 人怎么看见和管理 | ⬜ 接口已预留设计 | `docs/layered-architecture.md` 第五节 |
 
 详细设计（第 0 层 Token 体系、VPS 三类角色分权、网页端接口清单）：**[`docs/layered-architecture.md`](docs/layered-architecture.md)**。
@@ -67,19 +67,27 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 - 一个提交推多个文件天然原子；推送被拒就是该先 pull，不需要乐观锁和幂等键
 - 平台拒绝了服务器自己的密钥时返回 502 而不是 401，Agent 不会误以为自己的 token 坏了
 
-### 端点全景（`GET /manifest` 自描述，Agent 拿不准就查它）
+### 端点全景（线上 = `next` 二进制，api v2；拿不准就查 `GET /about`）
 
-| 端点 | 干什么 |
-|---|---|
-| `GET/POST /git/{github\|gitee}/{owner}/{repo}.git/…` | **git remote**：Agent 直接 `git clone`，之后 pull / branch / commit / push 全是原生 git；smart-HTTP 字节流原样转发，只替换认证头 |
-| `GET /about` | **一次返回项目全手册**（铁律、记忆结构、端点速查、错误处理、实时配置）——Agent 会话开始调它，记忆区不用再塞长提示词 |
-| `POST /proxy` | 通用转发：GitHub/Gitee 任意 REST API，全能力无白名单。Issue、PR、Release、Actions 都走这里 |
-| `GET /read` | 读一个文件返回明文（GitHub 默认 raw 省 33% 字节；`?sha=1` 走 JSON 模式返回真实 sha 供乐观锁） |
-| `POST /commit` | 写文件：传明文，服务端编码+查 sha；支持 `expected_sha` 乐观锁（409 冲突） |
-| `POST /append` | 追加日志：同路径串行、换行规范化，响应带 `line_start`/`total_lines` |
-| `POST /batch-read` | 一次取多文件（≤50），8 并发，partial/strict 两种失败语义 |
-| `GET /health` | 健康检查（含 token scope 分布） |
-| `GET /manifest` | 全部端点与参数 schema 的自描述文档 |
+| 端点 | 干什么 | 层 |
+|---|---|---|
+| `GET/POST /git/{github\|gitee}/{owner}/{repo}.git/…` | **git remote**：`git clone` 后 pull / branch / commit / push 全是原生 git；smart-HTTP 原样转发，只换认证头。无凭据时回 git 协议的 401 挑战 | 1 |
+| `GET /read` | 读一个文件返回明文（`?sha=1` 返回真实 sha 供乐观锁） | 1 |
+| `POST /commit` | 写文件（`expected_sha` 乐观锁 409）；`Source-App`/`Issue` trailer 由服务端写 | 1 |
+| `POST /append` | 追加日志：同路径串行，响应带 `line_start`/`total_lines` | 1 |
+| `POST /batch-read` | 一次取多文件（≤50），8 并发 | 1 |
+| `POST /proxy` | 通用转发：GitHub/Gitee 任意 REST。issue/PR/评论自动盖章 `> source: <app>` | 1 |
+| `GET /state` | 读记忆：`?key=` 单值 / `?prefix=` 列 key（含 rev/updated_by） | 3 |
+| `PUT` / `POST` / `DELETE /state` | 替换（乐观锁）/ 追加数组 / 归档（永不硬删） | 3 |
+| `GET /recall` | 记忆检索：大小写不敏感字面子串，只返 snippet，别人的私有键不可见 | 4 |
+| `POST /claim` | 任务原子认领：一条 issue 一个持有者，409 带已认领者 | 3 |
+| `POST /ops/exec` | 机器执行：`{host, cmd, timeout≤600}`，APP roles 必须覆盖目标机角色；无白名单，边界在目标机 sudo | 2 |
+| `POST /admin/token/issue` / `revoke` | Token 签发（明文只回一次）/ 吊销；仅 admin capability，且只在 ops 监听（8081） | 0 |
+| `GET /about` | 全手册 + `you` 身份块（app / capability / roles / platform 就绪态） | 0 |
+| `GET /health` | 健康（apps 数、version） | 0 |
+| `GET /ui*` | 网页端接口，501 预留 | 横切 |
+
+已移除：`POST /session`（会话机制，操作者拍板）；`/manifest`（未实现——`/about` 已含全部所需）；旧版 `/ops/logs /ops/test /ops/restart /ops/deploy` 四动作（随旧二进制下线，`agent-ops.sh` 仍保留这些动作供回滚用）。
 
 文件类接口（`/read` `/commit` `/append` `/batch-read`）是给**没有 shell、只能发 HTTP** 的 Agent 准备的，也适合"改一个记忆文件"这种小事。要动整个仓库，用 git。
 
@@ -106,7 +114,9 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 | `idempotency.go` / `retry.go` / `proxymode.go` | 写幂等、幂等 GET 重试、每请求代理模式 |
 | `gitee.go` / `body.go` / `pushreport.go` | Gitee 特殊处理、请求体辅助、push 结果解析 |
 
-测试文件覆盖：认证各种形式、只读令牌限制、git 端到端（真 git 对假源站）、协议溯源盖章、会话签发与校验、`/state` 乐观锁与归档、`/ops` 参数校验与 argv 构造、安全审查（shallow push fail-closed 等）。
+测试文件覆盖：认证各种形式、只读令牌限制、git 端到端（真 git 对假源站）、协议溯源盖章、`/state` 乐观锁与归档、`/ops/exec` 角色与 argv 校验、安全审查（shallow push fail-closed 等）。
+
+**`next/` 包（线上现行的二进制）**：与根目录旧代码并存于仓库，但**线上跑的是 `next`**（`go build ./next`）。新架构 = 七层：`registry.go`（一 APP 一 Token 登记表）、`hosts.go`（机器/角色表）、`ops.go`（`/ops/exec`）、`state.go` / `handlers_recall.go` / `handlers_claim.go`（记忆与协作）、`stamp.go`（盖章）、`events.go`（客观事件流）、`compat.go`（旧第 1 层移植的桥接层：capability 桥接、审计映射、ghost session）、`main.go`（双监听接线 + socket activation）。根目录旧代码保留仅作回滚参照，不再构建部署。
 
 ## 快速开始
 
@@ -209,11 +219,11 @@ ALERT_WEBHOOK_FORMAT=feishu        # json（默认）| feishu | wecom | dingtalk
 
 `json` 格式原样发送 `{"event","text","ts","repo","refs","token_fp","source"}`，适合接自己的服务。发送在后台进行，失败只记日志，不影响触发它的请求；告警里只有令牌指纹，没有令牌。
 
-## 会话与 APP 状态（第 0 / 4 层）
+## 身份与 APP 状态（第 0 / 4 层）
 
 Agent 的身份与记忆，2026-12-08 随 PR #55 上线并线上实测。
 
-> ⚠️ **会话部分已拍板移除**（2026-12-08）：身份到 APP 一层即止，不再区分会话。下文的 `/session`、`X-Agent-Session` 描述适用于当前线上（旧二进制）；新二进制（`next/`，见 `docs/layered-architecture.md`）不含会话，切换时下线。`you` 块与 `/state` 不受影响。
+> ⚠️ **会话已移除**（2026-12-08 切换完成）：身份到 APP 一层即止。`POST /session`、`X-Agent-Session`、`Source-Session` 已随新二进制下线（调用返回 404）；`you` 块与 `/state` 不受影响。下文的会话小节仅作历史记录。
 
 ### 身份：`/about` 的 `you` 块
 
@@ -385,7 +395,24 @@ git 通道（开发机实测，公开仓库，2026-12-06；**服务器上的速�
 | `ALERT_WEBHOOK_URL` | 告警 webhook 地址；不填则告警关闭 | — |
 | `ALERT_WEBHOOK_FORMAT` | `json` / `feishu` / `wecom` / `dingtalk` | `json` |
 | `ALERT_COOLDOWN_SEC` / `ALERT_AUTH_FAILURES` / `ALERT_AUTH_WINDOW_SEC` | 同类告警冷却秒数 / 鉴权失败告警阈值 / 统计窗口秒数 | `60` / `20` / `600` |
-| `TOKEN_HASH_FILE` 行格式 | `<sha256>`（rw）或 `<sha256>:ro` / `:rw`，改完 `kill -HUP` 热生效 | — |
+| `TOKEN_HASH_FILE` 行格式 | ⚠️ 旧格式，仅旧二进制使用；新二进制用 `REGISTRY_FILE` | — |
+
+**新二进制（`next`，线上现行）的环境变量**：
+
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `DATA_DIR` | 数据目录（0700；registry/machines/roles/audit/admin token 默认都在这里） | `./data` |
+| `REGISTRY_FILE` | APP 登记表：`<sha256> <app> <capability> [roles...] [cidr...]`，一行一 APP，**一 APP 一 Token**；重名/重哈希启动失败；SIGHUP 热重载 | `$DATA_DIR/apps.registry` |
+| `MACHINES_FILE` | 目标机表：`<alias> <addr> <port> <user>` | `$DATA_DIR/machines` |
+| `MACHINE_ROLES_FILE` | 机器角色：`<alias> <role>`，role ∈ proxy/deploy/sandbox | `$DATA_DIR/machine-roles` |
+| `OPS_LISTEN_ADDR` | 危险端点监听（/admin /ui；仅 loopback） | `127.0.0.1:8081` |
+| `ADMIN_TOKEN_FILE` | admin token 哈希；首次启动自动签发并打印一次明文 | `$DATA_DIR/admin.token` |
+| `STATE_DIR` | `/state`/`/recall` 落盘目录 | `$DATA_DIR/state` |
+| `TRUST_XFF` | 信任 X-Forwarded-For（nginx 设置时开） | false |
+| `AUTH_FAIL_MAX` / `AUTH_FAIL_WINDOW_SEC` | 出示凭据被拒的限速阈值/窗口 | 10 / 60 |
+| `SESSION_SECRET` | ⚠️ 已废弃（会话移除），新二进制不读取 | — |
+
+capability：`ro`（只读代码）/ `rw`（代码全链路 + 可 exec 覆盖到的机器）/ `ops` / `admin`（Token 管理）。roles 决定机器：APP roles 覆盖目标机 role 才能对其 `exec`。
 
 ⚠️ `.env`、`token_hashes.txt`、`audit.log` 都不要进 git。
 
@@ -413,11 +440,14 @@ go test ./...
 
 接下来的顺序由依赖关系决定（详见 [`docs/layered-architecture.md`](docs/layered-architecture.md) 第六节）：
 
-- [ ] 第 0 层收口：**一 APP 一 Token**（现在按机器分发），权限从绑机器改为绑 APP 角色
-- [ ] 第 2 层收口：`agent-ops.sh` 按机器角色分支（代理机/部署机/开发机各开不同动作）
-- [ ] 第 3 层：APP 身份分清后，打通跨 APP 协作
-- [ ] 第 4 层：记忆浏览器（网页端切入点），`/ui/*` 接口已在设计文档占位（新二进制的第 4 层数据面已实现，见层状态表）
-- [ ] 第 5 / 6 层：任务编排、观测自愈——等前面落地后按需要推进
+- [x] **2026-12-08 新二进制切换上线**：`next` 接管线上（main=c8aebbc），0~4 层全部生效
+- [x] 第 0 层收口：一 APP 一 Token（`apps.registry`），权限 = capability（代码）+ roles（机器）
+- [x] 第 2 层收口：`/ops/exec` 无白名单执行，边界在目标机角色用户 + sudo
+- [x] 第 3 层：`/state` `/claim` 跨 APP 协作与客观事件流上线
+- [x] 第 4 层：`/recall` 记忆检索上线
+- [ ] 客观事件接入仓库调用（`observeProxyCall` 接缝已就绪，`pr_merged` 等待启用）
+- [ ] 第 4 层网页端：记忆浏览器（`/ui` 已占位 501）
+- [ ] 第 5 / 6 层：任务编排、观测自愈——部署自回滚需在新系统重建
 - [ ] MCP 层（官方 go-sdk，给支持 MCP 的桌面端 Agent 用）
 
 ## 网页端（预留，未实现）
