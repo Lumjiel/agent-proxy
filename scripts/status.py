@@ -9,6 +9,7 @@ derived from the proxy (GET /health) and the platform (via POST /proxy), and it
 writes no file and changes no state.
 
     ./scripts/status.py            # human view
+    ./scripts/status.py --week     # just the weekly digest (what landed, who approved)
     ./scripts/status.py --json     # machine view
     ./scripts/status.py --check    # exit 1 when something drifted
 
@@ -22,12 +23,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 SERVER = os.environ.get("SERVER", "https://ap.lumjiel.top").rstrip("/")
 REPO = os.environ.get("REPO", "Lumjiel/agent-proxy")
@@ -177,7 +179,77 @@ def collect() -> dict:
             "updated": i.get("updated_at"),
         })
     out["issues"] = sorted(rows, key=lambda r: r["number"])
+    out["week"] = week(p, pulls)
     return out
+
+
+def source_app(text: str) -> str:
+    """The app the server stamped on a body or comment, or "" when unstamped."""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("> source:"):
+            return line[len("> source:"):].split("·")[0].strip()
+        if line:
+            break  # the stamp is always the first line
+    return ""
+
+
+def week(p: Proxy, pulls: list) -> dict:
+    """What actually landed in the last seven days, and who approved it.
+
+    Two extra calls per merged PR (its commits, then the issue's comments) —
+    capped at ten PRs so a busy week cannot turn a status check into a crawl.
+    """
+    since = datetime.now(timezone.utc) - timedelta(days=7)
+    merged = [pr for pr in pulls
+              if pr.get("merged_at")
+              and datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00")) >= since]
+    rows = []
+    for pr in merged[:10]:
+        author = source_app(pr.get("body") or "")
+        issue = ""
+        try:
+            for c in p.get(f"/repos/{OWNER}/{NAME}/pulls/{pr['number']}/commits",
+                           {"per_page": "100"}):
+                m = re.search(r"^Issue: #(\d+)", c["commit"]["message"], re.M)
+                if m:
+                    issue = m.group(1)
+                    break
+        except SystemExit:
+            issue = ""
+        approver = ""
+        if issue:
+            try:
+                for c in p.get(f"/repos/{OWNER}/{NAME}/issues/{issue}/comments",
+                               {"per_page": "100"}):
+                    body = c.get("body") or ""
+                    if any(x.strip().lower().startswith("verdict: approved")
+                           for x in body.splitlines()):
+                        approver = source_app(body) or approver
+            except SystemExit:
+                approver = ""
+            if not approver:
+                # No agent approval: the operator's `approved` label is the
+                # other way in, and a PR merged before #51 has only that.
+                try:
+                    iss = p.get(f"/repos/{OWNER}/{NAME}/issues/{issue}")
+                    if any(l["name"] == "approved" for l in iss.get("labels", [])):
+                        approver = "操作者"
+                except SystemExit:
+                    approver = ""
+        rows.append({"number": pr["number"], "title": pr["title"][:48],
+                     "author": author or "?", "approver": approver or "?",
+                     "issue": issue})
+    reverts = 0
+    try:
+        commits = p.get(f"/repos/{OWNER}/{NAME}/commits",
+                        {"sha": "main", "per_page": "100",
+                         "since": since.isoformat().replace("+00:00", "Z")})
+        reverts = sum(1 for c in commits
+                      if c["commit"]["message"].startswith("Revert "))
+    except SystemExit:
+        reverts = -1  # unknown, not zero
+    return {"merged": rows, "merged_total": len(merged), "reverts": reverts}
 
 
 def stale(iso: str | None, days: int) -> bool:
@@ -269,12 +341,27 @@ def render(d: dict) -> None:
         print("漂移     无")
 
 
+def render_week(d: dict) -> None:
+    """The digest the operator actually reads: what landed, who approved it."""
+    w = d["week"]
+    reverts = "未知" if w["reverts"] < 0 else str(w["reverts"])
+    print(f"本周     合并 {w['merged_total']} 个 PR，revert {reverts} 次")
+    for r in w["merged"]:
+        print(f"           #{r['number']:<3} {r['title']}  "
+              f"[写 {r['author']} · 批 {r['approver']}]")
+    if w["merged_total"] > len(w["merged"]):
+        print(f"           （另有 {w['merged_total'] - len(w['merged'])} 个未列出）")
+
+
 def main(argv: list[str]) -> int:
     d = collect()
     if "--json" in argv:
         print(json.dumps(d, ensure_ascii=False, indent=2))
+    elif "--week" in argv:
+        render_week(d)
     else:
         render(d)
+        render_week(d)
     if "--check" in argv:
         return 1 if drift(d) else 0
     return 0

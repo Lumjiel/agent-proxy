@@ -55,6 +55,8 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 				"meaning":        "the app identity this server resolved from YOUR token (you cannot claim one; the server knows which app you are)",
 				"issue_line":     "issue bodies you create get \"> source: <app> · device: <device>\" written on their first line by the server, over whatever you wrote there",
 				"issue_label":    "the server adds a source:<app> label to issues you create",
+				"comment_line":   "issue comments you create get the same first-line stamp — that is what makes an approval attributable; a comment without a source line does not count as an approval",
+				"approval":       "to approve a change, another app comments \"verdict: approved\" plus what it verified on the issue; you cannot approve your own app's change, and \"verdict: changes-requested\" or a hold label refuses it",
 				"commit_trailer": "soft convention: end commit messages with \"Source-App: <app>\" — the server does not rewrite commits, so write it yourself",
 			},
 			"branch_naming":      "agent/<app>/<issue>-<slug>, e.g. agent/claude-code-ios/28-push-verdict",
