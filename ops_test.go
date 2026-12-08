@@ -320,3 +320,74 @@ func TestOpsDeployAndRestart(t *testing.T) {
 		t.Errorf("argv must not use a shell string: %q", argv)
 	}
 }
+
+// #50 A1: an agent must not have to create an issue to discover its own
+// identity. /about resolves app/device from the token hash server-side, so
+// a client cannot claim one, and reports push rights and platforms.
+func TestAboutYouIdentity(t *testing.T) {
+	cfg := opsTestConfig(t, map[string]tokenScope{
+		"rwtok": scopeRW, "rotok": scopeRO, "opstok": scopeOPS, "stranger": scopeRW,
+	}, nil)
+	// device contains a space to exercise Fields() parsing; hashToken() is
+	// the helper used throughout this file for the registered tokens.
+	sf := filepath.Join(t.TempDir(), "sources.txt")
+	content := hashToken("rwtok") + " personal-agent iPhone 17 Pro\n" +
+		hashToken("opstok") + " ops-app iPhone\n"
+	if err := os.WriteFile(sf, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.SourceFile = sf
+	cfg.GitHubToken = "test-github-token" // the test stub has no upstreams by default
+	if err := cfg.reloadSources(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.OpsSSHPath = fakeSSH(t)
+	p := newTestProxy(t, cfg)
+
+	you := func(tok string) map[string]interface{} {
+		resp := doReq(t, http.MethodGet, p.URL+"/about",
+			map[string]string{"Authorization": "Bearer " + tok}, nil)
+		var d map[string]interface{}
+		if err := json.Unmarshal([]byte(bodyOf(t, resp)), &d); err != nil {
+			t.Fatal(err)
+		}
+		v, ok := d["you"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("no you block in /about: %v", d)
+		}
+		return v
+	}
+
+	rw := you("rwtok")
+	if rw["scope"] != "rw" || rw["source_app"] != "personal-agent" || rw["device"] != "iPhone 17 Pro" || rw["can_push"] != true {
+		t.Errorf("rw identity = %v", rw)
+	}
+	if rw["branch_prefix"] != "agent/personal-agent/" || rw["source_line"] != "> source: personal-agent · device: iPhone 17 Pro" {
+		t.Errorf("rw branch/stamp = %v", rw)
+	}
+	if rw["registered"] != true || rw["token_fp"] == "" {
+		t.Errorf("registered/fp = %v", rw)
+	}
+	if platforms, ok := rw["platforms"].(map[string]interface{}); !ok || platforms["github"] != true {
+		t.Errorf("platforms = %v", rw["platforms"])
+	}
+
+	ro := you("rotok")
+	if ro["scope"] != "ro" || ro["can_push"] != false {
+		t.Errorf("ro identity = %v", ro)
+	}
+	if ro["registered"] != false {
+		t.Errorf("unregistered token shown as registered: %v", ro)
+	}
+
+	op := you("opstok")
+	if op["scope"] != "ops" || op["can_push"] != false || op["source_app"] != "ops-app" {
+		t.Errorf("ops identity = %v", op)
+	}
+
+	// An anonymous request still gets 401, not an identity block.
+	resp := doReq(t, http.MethodGet, p.URL+"/about", nil, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("anonymous /about = %d, want 401", resp.StatusCode)
+	}
+}

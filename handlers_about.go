@@ -16,15 +16,42 @@ import (
 // Auth: accepts any valid token (ro or rw). No token values are ever returned.
 func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
-	fp, scope, ok := s.authenticate(r)
+	// The full hash is needed to resolve who the caller is: /about must answer
+	// "what app / device / scope am I?" without making the agent create an
+	// issue first just to read the server's stamp (#50 A1).
+	fp, hash, scope, ok := s.authenticateHash(r)
 	if !ok {
 		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	src, registered := s.cfg.sourceForRequest(hash)
 	s.cfg.audit(rid, fp, "-", "GET", "/about", 200, "")
 
+	// Everything here is resolved from the token by the server — the caller
+	// cannot claim an app or device by sending them in a header/body.
+	you := map[string]interface{}{
+		"scope":              string(scope),
+		"token_fp":           fp,
+		"registered":         registered,
+		"can_push":           scope == scopeRW,
+		"platforms":          map[string]bool{"github": s.cfg.GitHubToken != "", "gitee": s.cfg.GiteeToken != ""},
+		"protected_branches": s.cfg.ProtectedBranches,
+	}
+	if registered {
+		you["source_app"] = src.App
+		you["device"] = src.Device
+		you["source_line"] = src.line() // the exact stamp written on issues/PRs
+		you["branch_prefix"] = "agent/" + src.App + "/"
+	} else {
+		you["source_app"] = nil
+		you["device"] = nil
+		you["branch_prefix"] = "unregistered: ask the operator to add your token hash to TOKEN_SOURCES_FILE"
+		you["unregistered_note"] = "unregistered tokens cannot create issues (the source stamp is mandatory); git push still works for an rw token, but the CI provenance gate will refuse your commits"
+	}
+
 	body := map[string]interface{}{
+		"you":          you,
 		"service":      "agent-proxy",
 		"what_it_is":   "A self-hosted credential broker. The agent never sees real GitHub/Gitee tokens: it sends only this server's token, the server injects the real token and forwards. Read /manifest for full parameter schemas.",
 		"version_hint": "capabilities are self-describing — trust GET /manifest over any cached doc; new endpoints appear there first",
