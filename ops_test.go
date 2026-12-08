@@ -359,7 +359,7 @@ func TestAboutYouIdentity(t *testing.T) {
 	}
 
 	rw := you("rwtok")
-	if rw["scope"] != "rw" || rw["source_app"] != "personal-agent" || rw["device"] != "iPhone 17 Pro" || rw["can_push"] != true {
+	if rw["scope"] != "rw" || rw["app"] != "personal-agent" || rw["device"] != "iPhone 17 Pro" || rw["can_push"] != true {
 		t.Errorf("rw identity = %v", rw)
 	}
 	if rw["branch_prefix"] != "agent/personal-agent/" || rw["source_line"] != "> source: personal-agent · device: iPhone 17 Pro" {
@@ -381,7 +381,7 @@ func TestAboutYouIdentity(t *testing.T) {
 	}
 
 	op := you("opstok")
-	if op["scope"] != "ops" || op["can_push"] != false || op["source_app"] != "ops-app" {
+	if op["scope"] != "ops" || op["can_push"] != false || op["app"] != "ops-app" {
 		t.Errorf("ops identity = %v", op)
 	}
 

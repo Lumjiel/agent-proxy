@@ -137,6 +137,7 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 	// messages pass through untouched, which is why this cannot break callers
 	// that predate the protocol.
 	if src := s.cfg.sourceByFP(fp); src != nil {
+		src.Session = sessionFrom(ctx).sessionOrEmpty()
 		req.Message = stampCommitMessage(req.Message, *src, req.Issue)
 	}
 

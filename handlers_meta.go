@@ -45,6 +45,14 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"GET+POST /git/{github|gitee}/{owner}/{repo}.git/…": "git remote: clone / fetch / pull / push with plain git. The proxy token is the HTTP password, the platform credential is injected here, packfiles are relayed byte for byte (smart HTTP: info/refs, git-upload-pack, git-receive-pack). ro tokens fetch only; rw tokens push too — force-push and branch deletion are allowed, the platform's own rules are the only limit. Upstream rejecting the server's credential is reported as 502 (not 401). A token in the query string is refused (400).",
 			"GET /about":    "full operating guide in one call (rules, memory layout, endpoint quick-ref, error table, live config) — call at session start instead of keeping a long prompt; token required, no token values returned",
 			"GET /manifest": "this document, no auth required but token accepted",
+			"POST /session": map[string]interface{}{
+				"auth":    "a source-registered repo token; an unregistered token gets 403 because there is no app to bind a session to",
+				"returns": `{"session_id","session","app","device","scope","issued_at","expires_at","how_to_use","request_id"}`,
+				"use":     "send session_id as " + sessionHeader + " on every call. The id is HMAC-signed by the server (SESSION_SECRET) and bound to your app: it cannot be edited, and another app's id is refused. A verified session is appended to the source line as '· session: <8 hex>' and written into commit trailers as Source-Session",
+				"limits":  "one id per call; SESSION_TTL_HOURS (default 24) then it expires and you mint a new one",
+				"honest":  "a session proves which session made a call, never which model — nothing the server can observe would prove that",
+				"missing": "a call without the header, or with an invalid / expired / mismatched id, still goes through and is recorded as session: none with the reason. The git relay cannot send custom headers, so every git call is session: none",
+			},
 			"GET /read": map[string]interface{}{
 				"params": map[string]string{
 					"platform": "github|gitee (default gitee)",
