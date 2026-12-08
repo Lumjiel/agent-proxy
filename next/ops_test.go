@@ -250,16 +250,29 @@ func TestExecReportsTheTargetsOwnTimeout(t *testing.T) {
 	}
 }
 
-func TestDangerousEndpointsAreNotOnTheMainListener(t *testing.T) {
+// /admin and /ui stay exclusive to the ops listener (token administration
+// must never be reachable where the public nginx block points). /ops/exec is
+// deliberately served on BOTH listeners since the layer-1 switchover: this
+// deployment fronts the proxy with a single nginx server block, and machine
+// authority is the role check inside the handler, so the main listener is
+// safe for it.
+func TestDangerousEndpointsSplitAcrossListeners(t *testing.T) {
 	_, ts, ops, admin, _ := opsServer(t)
 	tok := issueApp(t, ops, admin, "personal-agent", "ops", "deploy")
 
-	if status, _ := call(t, ts, http.MethodPost, "/ops/exec", tok, map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusNotFound {
-		t.Errorf("main listener /ops/exec: status = %d, want 404", status)
-	}
 	if status, _ := call(t, ts, http.MethodPost, "/admin/token/issue", admin,
 		map[string]interface{}{"app": "x", "capability": "ro"}); status != http.StatusNotFound {
 		t.Errorf("main listener /admin/token/issue: status = %d, want 404", status)
+	}
+	if status, _ := call(t, ts, http.MethodPost, "/ui", tok, nil); status != http.StatusNotFound {
+		t.Errorf("main listener /ui: status = %d, want 404", status)
+	}
+	// exec answers on both listeners.
+	if status, _ := execCall(t, ops, tok, map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusOK {
+		t.Errorf("ops listener /ops/exec: status = %d, want 200", status)
+	}
+	if status, _ := call(t, ts, http.MethodPost, "/ops/exec", tok, map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusOK {
+		t.Errorf("main listener /ops/exec: status = %d, want 200", status)
 	}
 }
 
