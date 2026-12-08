@@ -2,11 +2,15 @@
 package main
 
 import (
+	"crypto/tls"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +35,49 @@ type config struct {
 	SSHPath        string // ssh binary; empty = "ssh" on PATH (tests inject a fake)
 	MaxBody        int64
 	TrustXFF       bool // believe X-Forwarded-For (only when nginx sets it)
+
+	// ---- Layer 1 (ported from the previous binary) ----
+	GitHubToken string
+	GiteeToken  string
+	GitHubBase  string
+	GiteeBase   string
+
+	GitHubGitBase string
+	GiteeGitBase  string
+	GiteeUsername string
+
+	giteeUserMu     sync.Mutex
+	giteeUser       string
+	giteeUserErr    error
+	giteeUserFailed time.Time
+	GiteeUserRetry  time.Duration
+
+	ProtectedBranches []string
+
+	HTTPClient *http.Client
+	GitClient  *http.Client
+
+	Timeout time.Duration
+
+	SHA       *shaCache
+	BatchTime time.Duration
+	BatchCnc  int
+
+	githubProxyURL *url.URL
+
+	AlertFormat       string
+	AlertAuthFailures int
+	AlertAuthWindow   time.Duration
+
+	alertClient  *http.Client
+	alertMu      sync.Mutex
+	lastAlert    map[string]time.Time
+	authFailMu   sync.Mutex
+	authFailures []time.Time
+	authAlerted  time.Time
+
+	relayMu     sync.Mutex
+	relayActive map[string]int
 
 	// Rejected-credential throttle and alerting (issue #60 §6).
 	AuthFailMax    int
@@ -143,4 +190,110 @@ func bootstrapAdmin(path string) (hash, plaintext string, err error) {
 		return "", "", fmt.Errorf("write admin token file: %w", err)
 	}
 	return hashToken(tok), tok, nil
+}
+
+// layer1Init builds everything the ported layer-1 handlers need: upstream
+// transports (pooled h1 with per-request proxy modes), git client, protected
+// branches, the write-path sha cache and the alert plumbing. Logic is
+// ported verbatim from the previous binary's loadConfig.
+func (c *config) layer1Init() error {
+	c.GitHubToken = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	c.GiteeToken = strings.TrimSpace(os.Getenv("GITEE_TOKEN"))
+	c.GitHubBase = strings.TrimRight(envOr("GITHUB_API_BASE", "https://api.github.com"), "/")
+	c.GiteeBase = strings.TrimRight(envOr("GITEE_API_BASE", "https://gitee.com/api/v5"), "/")
+	c.GitHubGitBase = strings.TrimRight(envOr("GITHUB_GIT_BASE", "https://github.com"), "/")
+	c.GiteeGitBase = strings.TrimRight(envOr("GITEE_GIT_BASE", "https://gitee.com"), "/")
+	c.GiteeUsername = strings.TrimSpace(os.Getenv("GITEE_USERNAME"))
+	c.GiteeUserRetry = 30 * time.Second
+	c.ProtectedBranches = protectBranches()
+
+	timeoutSec := 30
+	if v := os.Getenv("UPSTREAM_TIMEOUT_SEC"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("invalid UPSTREAM_TIMEOUT_SEC: %q", v)
+		}
+		timeoutSec = n
+	}
+	tlsHandshakeSec := 12
+	if v := os.Getenv("TLS_HANDSHAKE_TIMEOUT_SEC"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("invalid TLS_HANDSHAKE_TIMEOUT_SEC: %q", v)
+		}
+		tlsHandshakeSec = n
+	}
+	var githubProxy *url.URL
+	if ghProxy := strings.TrimSpace(os.Getenv("UPSTREAM_GITHUB_PROXY")); ghProxy != "" {
+		if u, err := url.Parse(ghProxy); err == nil {
+			githubProxy = u
+		}
+	}
+	c.githubProxyURL = githubProxy
+
+	pooled := &http.Transport{
+		Proxy: func(r *http.Request) (*url.URL, error) {
+			switch proxyModeFrom(r.Context()) {
+			case "direct":
+				return nil, nil
+			case "on":
+				if githubProxy != nil {
+					return githubProxy, nil
+				}
+				return nil, nil
+			default: // auto
+				if githubProxy != nil && strings.Contains(r.URL.Host, "github") {
+					return githubProxy, nil
+				}
+				return nil, nil
+			}
+		},
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   32,
+		MaxConnsPerHost:       64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   time.Duration(tlsHandshakeSec) * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		// HTTP/2 explicitly off (issue #24): h2 multiplexing stalls 1MB
+		// transfers behind GitHub flow control.
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	restTransport := defaultRetryRT(pooled)
+	// A large clone can spend a long time computing the pack before the
+	// first byte; the header timeout must not cut it off. Wrap AFTER the tweak.
+	gitRaw := pooled.Clone()
+	gitRaw.ResponseHeaderTimeout = 120 * time.Second
+	gitTransport := defaultRetryRT(gitRaw)
+
+	c.Timeout = time.Duration(timeoutSec) * time.Second
+	c.HTTPClient = &http.Client{Timeout: c.Timeout, Transport: restTransport}
+	// Redirects are handed to the client, never followed: the client has no
+	// credential for another host, and a 301 on a POST would drop its body.
+	c.GitClient = &http.Client{
+		Transport:     gitTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	c.SHA = newSHACache(2000, 5*time.Minute)
+	c.BatchTime = 15 * time.Second
+	c.BatchCnc = 8
+	if v := os.Getenv("BATCH_CONCURRENCY"); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 && n <= 32 {
+			c.BatchCnc = n
+		}
+	}
+
+	c.AlertFormat = strings.ToLower(envOr("ALERT_WEBHOOK_FORMAT", "json"))
+	if c.AlertCooldown == 0 {
+		c.AlertCooldown = 60 * time.Second
+	}
+	c.AlertAuthFailures = 20
+	c.AlertAuthWindow = 600 * time.Second
+	if c.AlertURL != "" {
+		c.alertClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	c.lastAlert = map[string]time.Time{}
+	c.relayActive = map[string]int{}
+	return nil
 }
