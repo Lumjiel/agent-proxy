@@ -211,7 +211,9 @@ ALERT_WEBHOOK_FORMAT=feishu        # json（默认）| feishu | wecom | dingtalk
 
 ## 会话与 APP 状态（第 0 / 4 层）
 
-Agent 的身份与记忆，2026-12-08 随 PR #55 上线并线上实测：
+Agent 的身份与记忆，2026-12-08 随 PR #55 上线并线上实测。
+
+> ⚠️ **会话部分已拍板移除**（2026-12-08）：身份到 APP 一层即止，不再区分会话。下文的 `/session`、`X-Agent-Session` 描述适用于当前线上（旧二进制）；新二进制（`next/`，见 `docs/layered-architecture.md`）不含会话，切换时下线。`you` 块与 `/state` 不受影响。
 
 ### 身份：`/about` 的 `you` 块
 
