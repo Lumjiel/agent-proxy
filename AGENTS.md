@@ -33,6 +33,50 @@
 - ❌ 坏的汇报：按**事件流**说——「PR #57 合并了，改了 99 行，CI 绿了」。操作者是一个人，事件流对他不友好；他想知道的是"现在到哪了、能用什么"，不是"你干了什么"。
 - 每次收口（合并/部署后）**顺手更新 README 的层状态表**——文档是活的状态，不是变更历史。
 
+## 开工三读与关键节点就写（新二进制第 3 层）
+
+新二进制（`next/`）的 `/state` 上线后，协作靠**共享状态**而不是靠人转述。规则见 [`docs/layer3-collab.md`](docs/layer3-collab.md)，这里只写你必须做的动作。
+
+**开工前读三样（开工三读）：**
+
+1. `GET /state?scope=shared&key=project/<owner>/<repo>` —— 项目文件：`goal` / `status` / `decisions` / `in_flight` / `next` / `blockers` / `owner`；
+2. `GET /state?scope=shared&prefix=apps/` —— 别的 APP 自报擅长什么（**自报、不可信**，别当授权用）；
+3. `GET /state?scope=shared&key=inbox/<你的 app>` —— 别人派给你的任务。
+
+再加一步：动手前 `POST /claim {"issue": <n>}` 认领这个 issue。拿到 **200** 才开工；拿到 **409** 说明别人已经认了（响应里写明是谁），换一条。
+
+**关键节点就写（不要攒到最后）：**
+
+- 做完一个决定 → 更新 `decisions`；
+- 开工 / 换手 → 更新 `in_flight`；
+- 卡住 → 更新 `blockers`；
+- 收工 / PR 合并 → 更新 `status` 与 `next`。
+
+写入**必须带 `expected_rev`**（`PUT /state {"scope","key","value","expected_rev"}`）。拿到 **409** 说明有人先写了：重新 `GET`、合并你的改动、用新的 `rev` 再写——**永远不要盲覆盖别人的状态**。
+
+**你不需要写的东西：** `shared/project/<owner>/<repo>/log-<YYYYMM>` 里的客观事件由服务端自己追加（PR 合并、issue 开/关、push、状态写入），你不去写、也写不了假的。
+
+**别的边界：**
+
+- 长文本放仓库，不放 `/state`（单值上限 64 KiB）；
+- `DELETE /state` 是**归档**不是删除，操作者事后仍能读；
+- 任务状态机就是值里的字段：`open → claimed → done`，没有自动过期，交回要手动改回 `open`；
+- `shared/apps/<app>` 里带 `"locked": true` 的键只有 admin 能改。
+
+**第四读（记忆与知识，第 4 层）：**
+
+- 先看 `GET /about` 的 `memory` 块：自己有多少记忆、几条已经 `stale`；
+- 再 `GET /recall?q=<关键词>&scope=all` 找相关记忆。**只做字面子串匹配**（没有语义检索），命中只给 `snippet` 和指针，要全文再 `GET /state`；
+- 检索只覆盖 `shared` 与你自己的 `app:<app>`，别人的私有记忆搜不到。
+
+**记忆怎么写：**
+
+- 私有记忆 `app:<app>/mem/<topic>`：一个主题一个键，自己读写；
+- 共享知识 `shared/knowledge/<topic>` 与项目笔记 `shared/project/<owner>/<repo>/notes`：**只能 `POST` 追加**；`PUT` 整体覆盖只有 admin 能做，否则别人写的东西会被你悄悄抹掉；
+- 条目里自己写的 `app` 字段**不可信**，对外一律以服务端记录的 `updated_by` 为准；
+- 值里可带可选的 `expires_at`（RFC3339）：过期不删任何东西，只在读时标 `stale: true`；看到 `stale` 自己决定重写、归档（`DELETE`）或提炼；
+- **收工时提炼一条**：把这次真正可传承的结论 `POST` 进 `shared/knowledge/<topic>`，来源（issue / PR / 相关键）写进条目的 `refs`。代理不做自动摘要，你不写就没有传承。
+
 ## 来源标注（服务端强制 + CI 校验）
 
 **服务端强制的（你不用做、也做不了假）：**

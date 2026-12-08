@@ -108,7 +108,29 @@ case "$ACTION" in
       "$(date -u +%FT%TZ)" "$RID" "$SOURCE" "$OLD_VER" "$NEW_VER" >> "$LOG"
     echo "deployed: $OLD_VER -> $NEW_VER"
     ;;
+  exec)
+    # usage: exec <request_id> <source> <timeout_seconds> <base64-command>
+    # One command per call. The command arrives base64-encoded as a single
+    # positional argument, so `set -- $SSH_ORIGINAL_COMMAND` above cannot
+    # split or reinterpret it; it is decoded here and handed to sh as ONE
+    # argument — no eval, no string building.
+    RID="${1:-unknown}"; SOURCE="${2:-unknown}"; TMO="${3:-120}"; B64="${4:-}"
+    case "$TMO" in
+      ''|*[!0-9]*) die "timeout must be an integer" ;;
+    esac
+    [ "$TMO" -ge 1 ] && [ "$TMO" -le 600 ] || die "timeout must be 1-600 seconds"
+    [ -n "$B64" ] || die "missing command"
+    CMD=$(printf '%s' "$B64" | base64 -d 2>/dev/null) || die "command is not valid base64"
+    [ -n "$CMD" ] || die "empty command"
+    # `timeout` puts the command in its own process group and kills the whole
+    # group when the deadline passes, so nothing is left behind. What the
+    # command may actually do is decided by this host's user and sudo rules.
+    timeout -k 5 "$TMO" sh -c "$CMD"
+    RC=$?
+    log "$RC"
+    exit "$RC"
+    ;;
   *)
-    die "unknown action: $ACTION (allowed: logs, test, restart, deploy)"
+    die "unknown action: $ACTION (allowed: exec, logs, test, restart, deploy)"
     ;;
 esac
