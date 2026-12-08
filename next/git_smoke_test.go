@@ -39,7 +39,7 @@ func TestGitChannelWiring(t *testing.T) {
 		t.Error("missing WWW-Authenticate on the git challenge")
 	}
 
-	// 2. An unregistered token → 403, nothing forwarded.
+	// 2. An unregistered token gets git's protocol-correct 401 challenge:
 	req, _ := http.NewRequest("GET", base+"/git/github/acme/demo.git/info/refs?service=git-upload-pack", nil)
 	req.SetBasicAuth("git", "not-registered")
 	resp2, err := http.DefaultClient.Do(req)
@@ -47,8 +47,8 @@ func TestGitChannelWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusForbidden {
-		t.Errorf("unregistered token = %d, want 403", resp2.StatusCode)
+	if resp2.StatusCode != http.StatusUnauthorized {
+		t.Errorf("unregistered token = %d, want 401 (git protocol)", resp2.StatusCode)
 	}
 
 	// 3. Registered rw token → the request is forwarded to the configured

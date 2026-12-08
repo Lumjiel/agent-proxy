@@ -144,12 +144,22 @@ func TestAnAppWithTwoRolesReachesBothMachineClasses(t *testing.T) {
 	}
 }
 
+// Authority for exec is the role check: capability gates the code surface,
+// roles gate machines (operator decision 2026-12-08 - one APP, one token,
+// roles decide machines). A rw APP whose roles cover the machine runs; a rw
+// APP without the role, and an unregistered token, are refused.
 func TestExecNeedsTheOpsCapability(t *testing.T) {
 	_, _, ops, admin, _ := opsServer(t)
 	rw := issueApp(t, ops, admin, "reader", "rw", "deploy")
 
-	if status, _ := execCall(t, ops, rw, map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusForbidden {
-		t.Errorf("rw app: status = %d, want 403", status)
+	if status, _ := execCall(t, ops, rw, map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusOK {
+		t.Errorf("rw app with the deploy role: status = %d, want 200", status)
+	}
+	noRole := issueApp(t, ops, admin, "roleless", "rw")
+	if status, body := execCall(t, ops, noRole, map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusForbidden {
+		t.Errorf("rw app without a role: status = %d, want 403", status)
+	} else if s, _ := body["error"].(string); s == "" {
+		t.Errorf("role refusal carries no reason: %v", body)
 	}
 	if status, _ := execCall(t, ops, "stranger", map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusForbidden {
 		t.Errorf("unregistered token: status = %d, want 403", status)
