@@ -24,6 +24,7 @@ type config struct {
 	RegistryFile   string
 	AdminTokenFile string
 	AuditFile      string
+	StateDir       string
 	MachinesFile   string
 	MachineRoles   string
 	SSHKeyPath     string
@@ -102,6 +103,7 @@ func loadConfig() (*config, error) {
 		RegistryFile:   envOr("REGISTRY_FILE", filepath.Join(dataDir, "apps.registry")),
 		AdminTokenFile: envOr("ADMIN_TOKEN_FILE", filepath.Join(dataDir, "admin.token")),
 		AuditFile:      envOr("AUDIT_LOG", filepath.Join(dataDir, "audit.log")),
+		StateDir:       envOr("STATE_DIR", filepath.Join(dataDir, "state")),
 		MachinesFile:   envOr("MACHINES_FILE", filepath.Join(dataDir, "machines")),
 		MachineRoles:   envOr("MACHINE_ROLES_FILE", filepath.Join(dataDir, "machine-roles")),
 		SSHKeyPath:     envOr("OPS_KEY_FILE", "./ops_key"),

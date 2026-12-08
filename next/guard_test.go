@@ -15,7 +15,7 @@ func TestAllowlistIsOffByDefaultAndClosedWhenSet(t *testing.T) {
 
 	// No allow field: any source address is fine.
 	open := issueApp(t, ops, admin, "open-app", "rw")
-	if status, _ := call(t, ts, http.MethodGet, "/state", open, nil); status != http.StatusNotFound {
+	if status, _ := call(t, ts, http.MethodGet, "/nope", open, nil); status != http.StatusNotFound {
 		t.Errorf("app without an allowlist: status = %d, want 404 (registered, path unserved)", status)
 	}
 
@@ -30,7 +30,7 @@ func TestAllowlistIsOffByDefaultAndClosedWhenSet(t *testing.T) {
 		t.Errorf("allow = %v, want the canonical CIDR", out["allow"])
 	}
 
-	status, out = call(t, ts, http.MethodGet, "/state", closed, nil)
+	status, out = call(t, ts, http.MethodGet, "/nope", closed, nil)
 	if status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 (body %v)", status, out)
 	}
@@ -42,7 +42,7 @@ func TestAllowlistIsOffByDefaultAndClosedWhenSet(t *testing.T) {
 	_, out = call(t, ops, http.MethodPost, "/admin/token/issue", admin,
 		map[string]interface{}{"app": "local-app", "capability": "rw", "allow": []string{"127.0.0.1"}})
 	local, _ := out["token"].(string)
-	if status, _ := call(t, ts, http.MethodGet, "/state", local, nil); status != http.StatusNotFound {
+	if status, _ := call(t, ts, http.MethodGet, "/nope", local, nil); status != http.StatusNotFound {
 		t.Errorf("app allowed from loopback: status = %d, want 404", status)
 	}
 }
@@ -53,7 +53,7 @@ func TestForwardedForIsIgnoredUnlessTrusted(t *testing.T) {
 		map[string]interface{}{"app": "closed-app", "capability": "rw", "allow": []string{"10.0.0.0/8"}})
 	tok, _ := out["token"].(string)
 
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/state", nil)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/nope", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("X-Forwarded-For", "10.1.2.3")
 	resp, err := ts.Client().Do(req)
@@ -66,7 +66,7 @@ func TestForwardedForIsIgnoredUnlessTrusted(t *testing.T) {
 	}
 
 	s.cfg.TrustXFF = true
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/state", nil)
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/nope", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("X-Forwarded-For", "1.2.3.4, 10.1.2.3")
 	resp, err = ts.Client().Do(req)
@@ -84,11 +84,11 @@ func TestRepeatedRejectionsAreThrottled(t *testing.T) {
 	s.guard = newAuthGuard(time.Minute, 2, "", 0)
 
 	for i := 0; i < 2; i++ {
-		if status, _ := call(t, ts, http.MethodGet, "/state", "bad-token", nil); status != http.StatusForbidden {
+		if status, _ := call(t, ts, http.MethodGet, "/nope", "bad-token", nil); status != http.StatusForbidden {
 			t.Fatalf("attempt %d: status = %d, want 403", i+1, status)
 		}
 	}
-	status, out := call(t, ts, http.MethodGet, "/state", "bad-token", nil)
+	status, out := call(t, ts, http.MethodGet, "/nope", "bad-token", nil)
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("third attempt: status = %d, want 429 (body %v)", status, out)
 	}
@@ -125,7 +125,7 @@ func TestRejectionBurstRaisesOneAlertWithoutTheToken(t *testing.T) {
 	s.guard = newAuthGuard(time.Minute, 2, hook.URL, time.Minute)
 
 	for i := 0; i < 4; i++ {
-		call(t, ts, http.MethodGet, "/state", "guessed-token", nil)
+		call(t, ts, http.MethodGet, "/nope", "guessed-token", nil)
 	}
 	select {
 	case a := <-alerts:

@@ -76,7 +76,7 @@ func TestRevokeStopsTheTokenForEveryCall(t *testing.T) {
 	_, ts, ops, admin := newTestServer(t)
 	tok := issueApp(t, ops, admin, "personal-agent", "rw")
 
-	if status, _ := call(t, ts, http.MethodGet, "/state", tok, nil); status != http.StatusNotFound {
+	if status, _ := call(t, ts, http.MethodGet, "/nope", tok, nil); status != http.StatusNotFound {
 		t.Fatalf("before revoke: status = %d, want 404 (registered but unserved path)", status)
 	}
 	status, out := call(t, ops, http.MethodPost, "/admin/token/revoke", admin,
@@ -88,7 +88,7 @@ func TestRevokeStopsTheTokenForEveryCall(t *testing.T) {
 		t.Errorf("revoked = %v, want personal-agent", out["revoked"])
 	}
 
-	if status, _ := call(t, ts, http.MethodGet, "/state", tok, nil); status != http.StatusForbidden {
+	if status, _ := call(t, ts, http.MethodGet, "/nope", tok, nil); status != http.StatusForbidden {
 		t.Errorf("after revoke: status = %d, want 403", status)
 	}
 	// /about still answers — it is how the app finds out it was revoked.

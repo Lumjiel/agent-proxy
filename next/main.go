@@ -1,9 +1,10 @@
 // main.go — wiring: config, registry, admin token, routes, SIGHUP (issue #59).
 //
 // This binary is the replacement for the current agent-proxy, not a companion:
-// same port, same path, no coexistence. It implements layer 0 (identity)
-// only; layers 1-4 land in later builds, which is why unknown paths answer 404
-// with "not implemented in this build" instead of pretending to be a gateway.
+// same port, same path, no coexistence. It implements layer 0 (identity),
+// layer 2 (server space) and layer 3 (collaboration); layers 1 and 4 land in
+// later builds, which is why unknown paths answer 404 with "not implemented in
+// this build" instead of pretending to be a gateway.
 package main
 
 import (
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +30,7 @@ type server struct {
 	cfg       *config
 	reg       *registry
 	hosts     *hosts
+	state     *stateStore
 	log       *auditLog
 	guard     *authGuard
 	adminHash string
@@ -44,6 +47,10 @@ func (s *server) mainRoutes() http.Handler {
 			s.handleHealth(w, r)
 		case "/about":
 			s.handleAbout(w, r)
+		case "/state":
+			s.requireIdentity(s.handleState)(w, r)
+		case "/claim":
+			s.requireIdentity(s.handleClaim)(w, r)
 		default:
 			s.handleUnknown(w, r)
 		}
@@ -102,7 +109,7 @@ func (s *server) handleUnknown(w http.ResponseWriter, r *http.Request) {
 		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusNotFound, "unknown path")
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error":      "not implemented in this build",
-			"why":        "this build ships layers 0-2; later layers land in later builds",
+			"why":        "this build ships layers 0, 2 and 3; layers 1 and 4 land in later builds",
 			"see":        "GET /about lists what exists today",
 			"request_id": rid,
 		})
@@ -118,6 +125,14 @@ func newServer(cfg *config, adminHash string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
+	stateDir := cfg.StateDir
+	if stateDir == "" {
+		stateDir = filepath.Join(cfg.DataDir, "state")
+	}
+	st, err := newStateStore(stateDir)
+	if err != nil {
+		return nil, err
+	}
 	al, err := openAudit(cfg.AuditFile)
 	if err != nil {
 		return nil, err
@@ -126,6 +141,7 @@ func newServer(cfg *config, adminHash string) (*server, error) {
 		cfg:       cfg,
 		reg:       reg,
 		hosts:     hs,
+		state:     st,
 		log:       al,
 		guard:     newAuthGuard(cfg.AuthFailWindow, cfg.AuthFailMax, cfg.AlertURL, cfg.AlertCooldown),
 		adminHash: adminHash,

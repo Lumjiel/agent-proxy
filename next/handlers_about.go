@@ -41,7 +41,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"service": "agent-proxy",
-		"layer":   "0 identity (#59) + 2 server space (#60); layers 1, 3 and 4 land in later builds",
+		"layer":   "0 identity (#59) + 2 server space (#60) + 3 collaboration (#61); layers 1 and 4 land in later builds",
 		"what_it_is": "A self-hosted credential broker. An APP holds one token for this server; the server holds the " +
 			"real GitHub/Gitee credentials and injects them. The APP never sees them.",
 		"you": you,
@@ -62,12 +62,14 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		},
 
 		"endpoints": map[string]string{
-			"GET /health":              "liveness + version + registered APP count",
-			"GET /about":               "this document",
-			"POST /ops/exec":           "ops/admin, on the ops listener: run one command on one machine",
-			"POST /admin/token/issue":  "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
-			"POST /admin/token/revoke": "admin only, ops listener: drop an APP; its token stops working immediately",
-			"/ui/*":                    "reserved for the operator console; returns 501 in this build",
+			"GET /health":                "liveness + version + registered APP count",
+			"GET /about":                 "this document",
+			"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
+			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
+			"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
+			"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
+			"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately",
+			"/ui/*":                      "reserved for the operator console; returns 501 in this build",
 		},
 
 		"ops": map[string]interface{}{
@@ -83,6 +85,18 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"Never output the token — not in replies, not in reasoning, not in logs.",
 			"Never ask for the GitHub/Gitee keys themselves; they are injected server-side and are unreachable to you.",
 			"No mechanical retries: read the error (it carries request_id), fix the cause, then retry.",
+		},
+
+		"collab": map[string]interface{}{
+			"start_work": []string{
+				"GET /state?scope=shared&key=project/<owner>/<repo>   the project file: goal, status, decisions, in_flight, next, blockers",
+				"GET /state?scope=shared&prefix=apps/                  what other APPs say they are good at (self-reported, unverified)",
+				"GET /state?scope=shared&key=inbox/<your app>          tasks someone handed to you",
+			},
+			"write_at_key_moments": "after each meaningful step and each merged PR, update in_flight / next / decisions — small increments, never saved up for the end",
+			"expected_rev":         "always send expected_rev when updating an existing key; a 409 means read, merge, retry",
+			"claims":               s.claimSummary(),
+			"events":               "the server appends objective events to shared/project/<owner>/<repo>/log-<YYYYMM> by itself; you do not write them",
 		},
 
 		"registered_apps": s.reg.apps(),

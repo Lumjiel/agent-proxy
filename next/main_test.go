@@ -111,10 +111,10 @@ func TestUnknownPathIs404ForRegisteredAnd403ForStranger(t *testing.T) {
 	_, ts, ops, admin := newTestServer(t)
 	tok := issueApp(t, ops, admin, "personal-agent", "rw")
 
-	if status, _ := call(t, ts, http.MethodGet, "/state", tok, nil); status != http.StatusNotFound {
+	if status, _ := call(t, ts, http.MethodGet, "/nope", tok, nil); status != http.StatusNotFound {
 		t.Errorf("registered app on /state: status = %d, want 404", status)
 	}
-	status, out := call(t, ts, http.MethodGet, "/state", "not-a-real-token", nil)
+	status, out := call(t, ts, http.MethodGet, "/nope", "not-a-real-token", nil)
 	if status != http.StatusForbidden {
 		t.Fatalf("stranger on /state: status = %d, want 403", status)
 	}
