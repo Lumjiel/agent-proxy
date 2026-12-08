@@ -12,6 +12,23 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 └──────────────────┘      └──────────────────┘      └──────────────┘
 ```
 
+## 分层架构
+
+这个项目按七层演进，每层只回答一个问题。看懂这张表，就看懂了项目的全部现状；**给操作者汇报进度时按这张表汇报，不要按 PR/commit 事件流汇报**。
+
+| 层 | 回答的问题 | 状态 | 详见 |
+|---|---|---|---|
+| **0 身份与信任** | 我是谁 | 🟡 半完成：`/session` + 盖章 + `you` 块已上线；**Token 仍按机器分发，未按 APP** | 本文「会话与 APP 状态」「多 Agent 协作协议」 |
+| **1 代码空间** | 我怎么写代码 | ✅ 完成可用，冻结 | 本文「它怎么解决」「端点全景」 |
+| **2 服务器空间** | 我怎么操作机器 | 🟡 5 台已接入；待按三类角色分权 | 本文「服务器运维接口 `/ops`」 |
+| **3 协作体验** | 我怎么和别人协作 | ⬜ 依赖第 0 层的 APP 身份 | `docs/layered-architecture.md` |
+| **4 记忆与知识** | 我怎么记住并传承 | 🟡 `/state` 基础设施已上线；记忆可视化待做（网页端切入点） | 本文「会话与 APP 状态」「网页端（预留）」 |
+| **5 任务编排** | 我怎么干完活 | ⬜ 未来 | — |
+| **6 观测与自愈** | 我怎么知道自己干对了 | 🟡 种子：`status.py`、deploy 自回滚、双侧日志、告警 | 本文「告警」 |
+| **网页端（横切）** | 人怎么看见和管理 | ⬜ 接口已预留设计 | `docs/layered-architecture.md` 第五节 |
+
+详细设计（第 0 层 Token 体系、VPS 三类角色分权、网页端接口清单）：**[`docs/layered-architecture.md`](docs/layered-architecture.md)**。
+
 ## 为什么做这个
 
 现在 personal agent 的手机端 App 一茬接一茬，妥妥的野蛮生长期。我用下来发现一个共有的别扭：这些 App 大多有个 2核2G 的沙箱环境，能跑 shell 和 git、能发 HTTP 请求，但没有持久化存储，也摸不到配置区——你想让它读写你的 GitHub/Gitee，就只能把 token 塞进它的记忆里。
@@ -76,13 +93,20 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 |---|---|
 | `main.go` | 入口、路由、中间件接线 |
 | `config.go` / `auth.go` | 配置与令牌、认证与响应辅助 |
+| `sources.go` | token → APP 身份反查（协作协议的来源登记，issue #30） |
+| `session.go` | 会话签发与校验：`POST /session`、`X-Agent-Session`（issue #53 P1） |
+| `state.go` | `/state` APP 级键值存储：私有/共享/归档、乐观锁（issue #53 P2） |
 | `upstream.go` / `commit.go` / `cache.go` | 上游读取、写路径与 sha 缓存 |
 | `handlers_git.go` | git 通道：smart-HTTP 字节流转发、认证头替换、Gitee 账户名解析 |
 | `handlers_content.go` / `handlers_batch.go` | `/read` `/commit` `/append` `/batch-read` |
 | `handlers_proxy.go` | `/proxy` 通用 REST 转发 |
-| `handlers_about.go` / `handlers_meta.go` | `/about` 自描述手册、`/health` `/manifest` |
-| `retry.go` / `proxymode.go` | 幂等 GET 重试、每请求代理模式 |
-| `handlers_git_test.go` / `handlers_content_test.go` | 回归测试，含用真 git 对着 `git-http-backend` 跑的端到端用例 |
+| `handlers_ops.go` | `/ops/logs/test/restart/deploy`：服务器运维（issue #31/#39） |
+| `handlers_about.go` / `handlers_meta.go` | `/about` 自描述手册（含 `you` 身份块）、`/health` `/manifest` |
+| `alerts.go` | 三类告警：推送、连续鉴权失败、上游凭据被拒 |
+| `idempotency.go` / `retry.go` / `proxymode.go` | 写幂等、幂等 GET 重试、每请求代理模式 |
+| `gitee.go` / `body.go` / `pushreport.go` | Gitee 特殊处理、请求体辅助、push 结果解析 |
+
+测试文件覆盖：认证各种形式、只读令牌限制、git 端到端（真 git 对假源站）、协议溯源盖章、会话签发与校验、`/state` 乐观锁与归档、`/ops` 参数校验与 argv 构造、安全审查（shallow push fail-closed 等）。
 
 ## 快速开始
 
@@ -184,6 +208,46 @@ ALERT_WEBHOOK_FORMAT=feishu        # json（默认）| feishu | wecom | dingtalk
 ```
 
 `json` 格式原样发送 `{"event","text","ts","repo","refs","token_fp","source"}`，适合接自己的服务。发送在后台进行，失败只记日志，不影响触发它的请求；告警里只有令牌指纹，没有令牌。
+
+## 会话与 APP 状态（第 0 / 4 层）
+
+Agent 的身份与记忆，2026-12-08 随 PR #55 上线并线上实测：
+
+### 身份：`/about` 的 `you` 块
+
+Agent 不用再"建一条 issue 看服务端盖章"来反推自己是谁。`GET /about` 顶层返回 `you`，全部字段由服务端从 token hash 反查，**Agent 无法自称身份**：
+
+```json
+"you": {
+  "app": "personal-agent",  "device": "iPhone",
+  "scope": "rw",            "can_push": true,
+  "registered": true,       "token_fp": "aa302a01",
+  "branch_prefix": "agent/personal-agent/",
+  "source_line": "> source: personal-agent · device: iPhone",
+  "platforms": {"github": true, "gitee": true},
+  "session": "",            "session_state": "missing"
+}
+```
+
+### 会话：`POST /session`
+
+Agent 自己申请会话，服务端用 `SESSION_SECRET` 签发 HMAC（`s1.<payload>.<sig>`），绑定 app、有过期（`SESSION_TTL_HOURS`，默认 24）。返回的 `session_id` 通过 `X-Agent-Session` 头随请求携带，进入盖章行（`· session: <8hex>`）、commit trailer（`Source-Session`）和审计日志。
+
+会话证明"同一次签发的调用 + 哪个 app"，**不证明**是哪个模型/进程（服务端观察不到）。没带/无效/过期/app 不匹配一律放行并记 `session: none`——git 通道发不了自定义头，拒绝会让 clone 直接坏掉；缺口显示出来比藏起来好。
+
+### 记忆：`/state`
+
+服务端持有的 APP 级键值存储（`STATE_DIR` 落盘），解决"同一 APP 新会话不知道上次留下什么"和"不同 APP 之间传递信息"：
+
+```
+GET    /state?key=<k>          读一个值（scope 可选，默认 app:<你的app>）
+GET    /state?prefix=<p>       列 key（rev/bytes/updated_by，不含值）
+PUT    /state {"key","value","expected_rev"?}   原子替换（乐观锁 409）
+POST   /state {"key","entry"}  追加进数组值（不存在则创建）
+DELETE /state?key=<k>          归档（进 .archive/，永不硬删）
+```
+
+两个作用域：`app:<你的app>`（私有，别的 APP 读不到）和 `shared`（全登记 APP 可读写，每次写入记录 `updated_by` 的 app 与 session）。审计日志只记 key 不记 value。
 
 ## 多 Agent 协作协议
 
@@ -302,6 +366,11 @@ git 通道（开发机实测，公开仓库，2026-12-06；**服务器上的速�
 | `GITEE_USERNAME` | Gitee git 鉴权用的用户名；不填则用令牌查一次账户名并缓存 | 自动查询 |
 | `LISTEN_ADDR` | 监听地址 | `:8080` |
 | `AUDIT_LOG` | 审计日志路径 | `./audit.log` |
+| `TOKEN_SOURCES_FILE` | APP 身份登记：`<sha256> <app> [device]`，未登记 token 不能建 issue/PR/会话 | `./token_sources.txt` |
+| `PROTECTED_BRANCHES` | 禁止经代理直接 push 的分支，逗号分隔；`off` 关闭 | `main` |
+| `OPS_HOSTS_FILE` | `/ops` 目标机表：`alias host port user` | `./ops_hosts.txt` |
+| `OPS_KEY_FILE` | ops SSH 私钥路径（0600；公钥在目标机 `authorized_keys` 带 `command=` 前缀） | `./ops_key` |
+| `OPS_TOKENS_FILE` | ops token 明文映射 `alias token`（0600；`/about` 仅对 ops scope 发放） | `./ops_tokens.txt` |
 | `SESSION_SECRET` | 会话标识（`POST /session`）的 HMAC 签名密钥。**必填：没设就拒绝启动**，避免服务看起来正常但每次调用都丢掉会话归属 | — |
 | `SESSION_TTL_HOURS` | 会话有效期（1–2160） | `24` |
 | `STATE_DIR` | `/state` 的落盘目录（`app/<app>/` 私有、`shared/` 共享、`.archive/` 归档）。**建议放在仓库之外**（如 `/var/lib/agent-proxy/state`），部署脚本不会清它 | `./state` |
@@ -330,15 +399,28 @@ go test ./...
 
 推到 GitHub 后，CI（`.github/workflows/ci.yml`）会跑同样的检查并产出 `agent-proxy-linux` 构建产物。
 
-## 路线图
+## 路线图（按层推进）
 
-- [x] git 通道：服务器充当 Agent 的 git remote，clone / branch / commit / push 用原生 git
-- [x] ro/rw 双令牌分级（token_hashes.txt `hash:ro|rw`，403 带 scope 字段）
-- [x] /about 自描述全手册 + AGENT_PROMPT 精简为三行（Agent 记忆不再塞长提示词）
-- [x] 每请求 proxy 参数 + TLS 12s + 幂等 GET 重试（issue #24/#25）
-- [x] 告警通知（推送、连续鉴权失败、上游凭据被拒）
-- [x] 版本号写进二进制 + CI
+已完成的功能里程碑：
+
+- [x] 第 1 层：git 通道、ro/rw 分级、`/about` 自描述、幂等重试、告警、版本号进二进制
+- [x] 第 0 层半程：`POST /session` 会话签发、来源盖章全链路（issue/PR/评论/trailer）、`/about you` 身份块
+- [x] 第 4 层地基：`/state` APP 级存储（私有/共享/归档/乐观锁）
+- [x] 第 2 层半程：`/ops` 四动作接通 5 台服务器，deploy 自构建 + 自回滚
+- [x] 协议：CI 门禁（trailer + source 标签），批准节点按 #56 移除
+
+接下来的顺序由依赖关系决定（详见 [`docs/layered-architecture.md`](docs/layered-architecture.md) 第六节）：
+
+- [ ] 第 0 层收口：**一 APP 一 Token**（现在按机器分发），权限从绑机器改为绑 APP 角色
+- [ ] 第 2 层收口：`agent-ops.sh` 按机器角色分支（代理机/部署机/开发机各开不同动作）
+- [ ] 第 3 层：APP 身份分清后，打通跨 APP 协作
+- [ ] 第 4 层：记忆浏览器（网页端切入点），`/ui/*` 接口已在设计文档占位
+- [ ] 第 5 / 6 层：任务编排、观测自愈——等前面落地后按需要推进
 - [ ] MCP 层（官方 go-sdk，给支持 MCP 的桌面端 Agent 用）
+
+## 网页端（预留，未实现）
+
+定位是**横切所有层的观察面/控制面**：Token 下发、APP 登记、机器健康、记忆浏览（按 APP 看每层状态，一屏可见）。设计约束：只读优先、操作者登录态（与 Agent token 完全隔离）、只聚合已有 API 不另起数据源、明文 token 不进网页。接口清单与切入顺序见 [`docs/layered-architecture.md`](docs/layered-architecture.md) 第五、六节——**从第 4 层记忆浏览器切入**，因为 `/state` 的数据现在只有 Agent 能看见，人建不了全局认知。
 
 ## 致谢
 
