@@ -27,3 +27,5 @@ patches/
 ops_tokens.txt
 ops_tokens*.txt
 token_sources.txt
+# /state 的本地落盘目录（永远不入仓）
+state/

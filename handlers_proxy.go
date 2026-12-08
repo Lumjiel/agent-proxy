@@ -119,6 +119,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				"issue creation requires a source-registered token: the operator must add a line \"<sha256-hex> <app> [device]\" to the token sources file and reload")
 			return
 		}
+		src.Session = sessionFrom(r.Context()).sessionOrEmpty()
 		stampIssueSource(req.Body, src)
 	}
 
@@ -135,6 +136,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				"pull-request creation requires a source-registered token: the operator must add a line \"<sha256-hex> <app> [device]\" to the token sources file and reload")
 			return
 		}
+		src.Session = sessionFrom(r.Context()).sessionOrEmpty()
 		stampPRSource(req.Body, src)
 		prSrc = &src
 	}
@@ -145,6 +147,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// and the protocol gate does not count them.
 	if method == http.MethodPost && isIssueCommentCreatePath(req.Platform, req.Path) {
 		if src, registered := s.cfg.sourceForRequest(hash); registered {
+			src.Session = sessionFrom(r.Context()).sessionOrEmpty()
 			stampCommentSource(req.Body, src)
 		}
 	}

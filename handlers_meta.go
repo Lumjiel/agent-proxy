@@ -45,6 +45,36 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"GET+POST /git/{github|gitee}/{owner}/{repo}.git/…": "git remote: clone / fetch / pull / push with plain git. The proxy token is the HTTP password, the platform credential is injected here, packfiles are relayed byte for byte (smart HTTP: info/refs, git-upload-pack, git-receive-pack). ro tokens fetch only; rw tokens push too — force-push and branch deletion are allowed, the platform's own rules are the only limit. Upstream rejecting the server's credential is reported as 502 (not 401). A token in the query string is refused (400).",
 			"GET /about":    "full operating guide in one call (rules, memory layout, endpoint quick-ref, error table, live config) — call at session start instead of keeping a long prompt; token required, no token values returned",
 			"GET /manifest": "this document, no auth required but token accepted",
+			"POST /session": map[string]interface{}{
+				"auth":    "a source-registered repo token; an unregistered token gets 403 because there is no app to bind a session to",
+				"returns": `{"session_id","session","app","device","scope","issued_at","expires_at","how_to_use","request_id"}`,
+				"use":     "send session_id as " + sessionHeader + " on every call. The id is HMAC-signed by the server (SESSION_SECRET) and bound to your app: it cannot be edited, and another app's id is refused. A verified session is appended to the source line as '· session: <8 hex>' and written into commit trailers as Source-Session",
+				"limits":  "one id per call; SESSION_TTL_HOURS (default 24) then it expires and you mint a new one",
+				"honest":  "a session proves which session made a call, never which model — nothing the server can observe would prove that",
+				"missing": "a call without the header, or with an invalid / expired / mismatched id, still goes through and is recorded as session: none with the reason. The git relay cannot send custom headers, so every git call is session: none",
+			},
+			"GET /state": map[string]interface{}{
+				"auth":    "a source-registered token (ro is enough to read)",
+				"params":  map[string]string{"scope": "app:<your app> | shared (default app:<your app>)", "key": "one key; returns the value with rev/bytes/updated_at/updated_by", "prefix": "list keys with that prefix (no values) — used when key is absent"},
+				"returns": `{"scope","key","value","rev","bytes","updated_at","updated_by"}` + " or " + `{"scope","prefix","count","keys":[{key,rev,bytes,updated_at,updated_by}]}`,
+				"status":  "404 when the key does not exist; 403 when the scope is another app's",
+			},
+			"PUT /state": map[string]interface{}{
+				"auth":   "rw token",
+				"body":   `{"scope"?, "key", "value" (any JSON), "expected_rev"?}`,
+				"lock":   "expected_rev must equal the current rev (0 = the key must not exist) or the answer is 409 with current_rev — this is how two sessions of one app avoid overwriting each other",
+				"status": "400 bad key or missing value, 413 value over the size limit, 507 scope quota reached",
+			},
+			"POST /state": map[string]interface{}{
+				"auth": "rw token",
+				"body": `{"scope"?, "key", "entry" (any JSON), "expected_rev"?}`,
+				"does": "appends entry to an array value; creates the array when the key is absent. A non-array value answers 409 — use PUT to replace it",
+			},
+			"DELETE /state": map[string]interface{}{
+				"auth":   "rw token",
+				"params": map[string]string{"scope": "optional", "key": "required"},
+				"does":   "moves the value under .archive/ with a timestamp; nothing is ever hard-deleted. 404 when the key does not exist",
+			},
 			"GET /read": map[string]interface{}{
 				"params": map[string]string{
 					"platform": "github|gitee (default gitee)",
@@ -93,7 +123,7 @@ func (s *server) handleManifest(w http.ResponseWriter, r *http.Request) {
 				},
 				"gitee_rewrite":   "paths /repos/{o}/{r}/issues/{n}[/comments] are auto-rewritten to owner-level /repos/{o}/issues/{n} with params.repo={r} (Gitee API quirk)",
 				"issue_gate":      "POST issue creation needs a source-registered token (see TOKEN_SOURCES_FILE in the operator docs): the server writes \"> source: <app> · device: <device>\" on the body's first line and adds the source:<app> label, overriding anything the client claimed; unregistered tokens get 403",
-				"comment_stamp":   "POST /repos/{o}/{r}/issues/{n}/comments gets the same first-line source stamp for registered tokens (Gitee: owner-level path after rewrite). An unregistered token's comment is forwarded unstamped — it is not an approval and the protocol gate ignores it",
+				"comment_stamp":   "POST /repos/{o}/{r}/issues/{n}/comments gets the same first-line source stamp for registered tokens (Gitee: owner-level path after rewrite). An unregistered token's comment is forwarded unstamped, so it cannot be attributed to an app afterwards",
 				"upstream_errors": "status preserved; body gets request_id + upstream_status injected (JSON) or wrapped (non-JSON)",
 				"use_for":         "everything that is not a file or a git operation: issues, pull requests, releases, actions, search",
 			},

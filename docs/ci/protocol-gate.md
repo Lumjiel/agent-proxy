@@ -50,7 +50,9 @@ GitHub 打开 `.github/workflows/ci.yml` → 编辑 → 在 `jobs:` 末尾粘贴
 
 1. 末尾有 `Source-App: <app>`（`^[a-z0-9]+(-[a-z0-9]+)*$`）；
 2. 有 `Issue: #<n>`，且该 issue 带 `source:<app>`——与 trailer 的 app 一致；
-3. 该 issue 带 `approved`。
+3. 该 issue 不带 `hold`（操作者刹车）。
+
+不检查批准（issue #56）：没有 `approved` 标签要求，也没有 `verdict:` 评论规则。
 
 任何一条不满足，job 变红并逐条指出「哪条 commit、破了哪条规则、怎么修」，所以 PR 合不了。
 

@@ -9,7 +9,7 @@ derived from the proxy (GET /health) and the platform (via POST /proxy), and it
 writes no file and changes no state.
 
     ./scripts/status.py            # human view
-    ./scripts/status.py --week     # just the weekly digest (what landed, who approved)
+    ./scripts/status.py --week     # just the weekly digest (what landed, who wrote it)
     ./scripts/status.py --json     # machine view
     ./scripts/status.py --check    # exit 1 when something drifted
 
@@ -175,7 +175,7 @@ def collect() -> dict:
             "number": i["number"],
             "title": i["title"][:58],
             "claims": [l[len(CLAIM_PREFIX):] for l in labels if l.startswith(CLAIM_PREFIX)],
-            "approved": "approved" in labels,
+            "hold": "hold" in labels,
             "updated": i.get("updated_at"),
         })
     out["issues"] = sorted(rows, key=lambda r: r["number"])
@@ -195,10 +195,10 @@ def source_app(text: str) -> str:
 
 
 def week(p: Proxy, pulls: list) -> dict:
-    """What actually landed in the last seven days, and who approved it.
+    """What actually landed in the last seven days, and which app wrote it.
 
-    Two extra calls per merged PR (its commits, then the issue's comments) —
-    capped at ten PRs so a busy week cannot turn a status check into a crawl.
+    One extra call per merged PR (its commits, for the issue link) — capped at
+    ten PRs so a busy week cannot turn a status check into a crawl.
     """
     since = datetime.now(timezone.utc) - timedelta(days=7)
     merged = [pr for pr in pulls
@@ -217,29 +217,8 @@ def week(p: Proxy, pulls: list) -> dict:
                     break
         except SystemExit:
             issue = ""
-        approver = ""
-        if issue:
-            try:
-                for c in p.get(f"/repos/{OWNER}/{NAME}/issues/{issue}/comments",
-                               {"per_page": "100"}):
-                    body = c.get("body") or ""
-                    if any(x.strip().lower().startswith("verdict: approved")
-                           for x in body.splitlines()):
-                        approver = source_app(body) or approver
-            except SystemExit:
-                approver = ""
-            if not approver:
-                # No agent approval: the operator's `approved` label is the
-                # other way in, and a PR merged before #51 has only that.
-                try:
-                    iss = p.get(f"/repos/{OWNER}/{NAME}/issues/{issue}")
-                    if any(l["name"] == "approved" for l in iss.get("labels", [])):
-                        approver = "操作者"
-                except SystemExit:
-                    approver = ""
         rows.append({"number": pr["number"], "title": pr["title"][:48],
-                     "author": author or "?", "approver": approver or "?",
-                     "issue": issue})
+                     "author": author or "?", "issue": issue})
     reverts = 0
     try:
         commits = p.get(f"/repos/{OWNER}/{NAME}/commits",
@@ -279,11 +258,6 @@ def drift(d: dict) -> list[str]:
     for a in d["branches"]["abandoned"]:
         bad.append(f"残留分支（PR 已关未合，分支还在）：{a}")
     for i in d["issues"]:
-        # Approved-but-unclaimed only matters once it is clearly stalled:
-        # right after approval it is simply "not started yet", and flagging
-        # that turns the page into the noise it is meant to remove.
-        if i["approved"] and not i["claims"] and stale(i["updated"], days=3):
-            bad.append(f"#{i['number']} 已批准但 3 天没人认领")
         if len(i["claims"]) > 1:
             bad.append(f"#{i['number']} 被多方同时认领：{', '.join(i['claims'])}")
     return bad
@@ -329,8 +303,8 @@ def render(d: dict) -> None:
     print(f"issue    {len(d['issues'])} 个 open")
     for i in d["issues"]:
         who = ", ".join(i["claims"]) if i["claims"] else "无人认领"
-        flag = "已批准" if i["approved"] else "待批"
-        print(f"           #{i['number']:<3} {i['title']}  [{flag} · {who}]")
+        flag = "hold · " if i["hold"] else ""
+        print(f"           #{i['number']:<3} {i['title']}  [{flag}{who}]")
 
     bad = drift(d)
     if bad:
@@ -342,13 +316,12 @@ def render(d: dict) -> None:
 
 
 def render_week(d: dict) -> None:
-    """The digest the operator actually reads: what landed, who approved it."""
+    """The digest the operator actually reads: what landed, and who wrote it."""
     w = d["week"]
     reverts = "未知" if w["reverts"] < 0 else str(w["reverts"])
     print(f"本周     合并 {w['merged_total']} 个 PR，revert {reverts} 次")
     for r in w["merged"]:
-        print(f"           #{r['number']:<3} {r['title']}  "
-              f"[写 {r['author']} · 批 {r['approver']}]")
+        print(f"           #{r['number']:<3} {r['title']}  [写 {r['author']}]")
     if w["merged_total"] > len(w["merged"]):
         print(f"           （另有 {w['merged_total'] - len(w['merged'])} 个未列出）")
 

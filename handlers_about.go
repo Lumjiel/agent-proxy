@@ -18,43 +18,25 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
 	// The full hash is needed to resolve who the caller is: /about must answer
 	// "what app / device / scope am I?" without making the agent create an
-	// issue first just to read the server's stamp (#50 A1).
+	// issue first just to read the server's stamp (#50 A1, #53).
 	fp, hash, scope, ok := s.authenticateHash(r)
 	if !ok {
 		s.cfg.audit(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	src, registered := s.cfg.sourceForRequest(hash)
 	s.cfg.audit(rid, fp, "-", "GET", "/about", 200, "")
-
-	// Everything here is resolved from the token by the server — the caller
-	// cannot claim an app or device by sending them in a header/body.
-	you := map[string]interface{}{
-		"scope":              string(scope),
-		"token_fp":           fp,
-		"registered":         registered,
-		"can_push":           scope == scopeRW,
-		"platforms":          map[string]bool{"github": s.cfg.GitHubToken != "", "gitee": s.cfg.GiteeToken != ""},
-		"protected_branches": s.cfg.ProtectedBranches,
-	}
-	if registered {
-		you["source_app"] = src.App
-		you["device"] = src.Device
-		you["source_line"] = src.line() // the exact stamp written on issues/PRs
-		you["branch_prefix"] = "agent/" + src.App + "/"
-	} else {
-		you["source_app"] = nil
-		you["device"] = nil
-		you["branch_prefix"] = "unregistered: ask the operator to add your token hash to TOKEN_SOURCES_FILE"
-		you["unregistered_note"] = "unregistered tokens cannot create issues (the source stamp is mandatory); git push still works for an rw token, but the CI provenance gate will refuse your commits"
-	}
+	si := sessionFrom(r.Context())
 
 	body := map[string]interface{}{
-		"you":          you,
 		"service":      "agent-proxy",
 		"what_it_is":   "A self-hosted credential broker. The agent never sees real GitHub/Gitee tokens: it sends only this server's token, the server injects the real token and forwards. Read /manifest for full parameter schemas.",
 		"version_hint": "capabilities are self-describing — trust GET /manifest over any cached doc; new endpoints appear there first",
+
+		// Who the caller is, answered by the server rather than guessed
+		// (issue #53; this is also #50 A1): branch names, trailers and the
+		// audit trail all need it.
+		"you": s.youBlock(hash, scope, si),
 
 		"connection": map[string]interface{}{
 			"auth_header": "Authorization: Bearer <token> (preferred)",
@@ -77,26 +59,40 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		// Collaboration protocol (issue #30): how multi-agent work is
 		// coordinated so every change is attributable to the app that made it.
 		"protocol": map[string]interface{}{
-			"summary": "Five steps: align in an issue -> work on agent/<app>/<issue>-<slug> -> pull request -> human merges -> everything traces back to your app. The server enforces the traceable parts.",
+			"summary": "Four steps: align in an issue -> work on agent/<app>/<issue>-<slug> -> pull request -> merge it yourself. Nobody approves anything (issue #56); what the server enforces is that everything traces back to your app.",
 			"your_source": map[string]string{
 				"meaning":        "the app identity this server resolved from YOUR token (you cannot claim one; the server knows which app you are)",
 				"issue_line":     "issue bodies you create get \"> source: <app> · device: <device>\" written on their first line by the server, over whatever you wrote there",
 				"issue_label":    "the server adds a source:<app> label to issues you create",
-				"comment_line":   "issue comments you create get the same first-line stamp — that is what makes an approval attributable; a comment without a source line does not count as an approval",
-				"approval":       "to approve a change, another app comments \"verdict: approved\" plus what it verified on the issue; you cannot approve your own app's change, and \"verdict: changes-requested\" or a hold label refuses it",
+				"comment_line":   "issue comments you create get the same first-line stamp, so every opinion on an issue can be attributed to an app afterwards",
+				"session":        "a session id is minted by POST /session and signed by the server; it is appended to the source line as '· session: <id>' and written into commit trailers as Source-Session. It proves which session, never which model",
+				"no_approval":    "there is no approval step: open the issue, branch, open the PR, merge it. The only thing that stops a merge is the operator's hold label on the issue",
 				"commit_trailer": "soft convention: end commit messages with \"Source-App: <app>\" — the server does not rewrite commits, so write it yourself",
 			},
 			"branch_naming":      "agent/<app>/<issue>-<slug>, e.g. agent/claude-code-ios/28-push-verdict",
 			"protected_branches": s.cfg.ProtectedBranches,
 			"protected_note":     "direct pushes to these refs are refused at the relay with a readable error; work on a feature branch and open a PR via /proxy",
-			"five_steps": []string{
-				"1. align: open an issue describing goal, scope and acceptance; wait for the operator's approval before writing code",
+			"four_steps": []string{
+				"1. align: open an issue describing goal, scope and acceptance — then go ahead, nobody has to approve it",
 				"2. execute: branch agent/<app>/<issue>-<slug>; all changes land there, never on a protected branch",
 				"3. PR: state source app/device, the issue it closes, files touched, how you verified locally, what you did not do",
-				"4. merge: the operator merges after CI; your direct pushes to protected branches are refused",
-				"5. trace: issues carry source:<app> labels; audit logs and push alerts record your app beside every action",
+				"4. merge: merge it yourself once CI is green (PUT /repos/<owner>/<repo>/pulls/<n>/merge); your direct pushes to protected branches are refused",
+				"trace: issues carry source:<app> labels; audit logs and push alerts record your app beside every action",
 			},
 			"registered_apps": s.cfg.registeredApps(),
+		},
+
+		// Server-side memory (issue #53, P2): what an app keeps across its own
+		// sessions, and what apps hand to each other.
+		"state": map[string]interface{}{
+			"what":    "small key/value memory kept by this server, so a new session of yours does not start from nothing",
+			"scopes":  map[string]string{"app:<your app>": "private to you — no other app can read or write it", "shared": "every registered app may read and write; each write records which app and session made it"},
+			"default": "scope defaults to app:<your app> when you leave it out",
+			"calls":   []string{"GET /state?key=<k> — one value (scope optional)", "GET /state?prefix=<p> — key list with rev/bytes/updated_by, no values", "PUT /state {\"key\",\"value\", \"expected_rev\"?} — replace a value", "POST /state {\"key\",\"entry\"} — append to an array value (creates it if absent)", "DELETE /state?key=<k> — archive it; nothing is ever hard-deleted"},
+			"locking": "every write bumps rev; pass expected_rev (0 = must not exist) and a stale value gets 409 with current_rev instead of overwriting another session's work",
+			"limits":  fmt.Sprintf("value <= %d KiB, key 1-200 chars of [A-Za-z0-9._/-] with no dot-prefixed segment, <= %d keys and <= %d MiB per scope; oversized value = 413, scope full = 507", stateValueMaxBytes/1024, stateScopeMaxKeys, stateScopeMaxBytes/(1024*1024)),
+			"honest":  "state is not a replacement for the memory repo: long text, skills and journals belong in git. Never store secrets, tokens or keys here — values are readable by whoever holds your token",
+			"trace":   "the audit log records scope, key, bytes and status, never the value",
 		},
 
 		"server_ops": map[string]interface{}{
@@ -132,6 +128,8 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		"endpoints": map[string]string{
 			"git (primary)":    "clone/fetch/pull/push a whole repository with plain git — see the git block above",
 			"GET /about":       "this document — call once at session start; no long prompt needed in memory",
+			"POST /session":    "mint a session for yourself (send the returned id as " + sessionHeader + " on every call) — see the you block above",
+			"/state":           "server-side memory that survives your sessions: GET one key or list a prefix, PUT a value (optionally with expected_rev), POST appends to an array, DELETE archives. Scopes: app:<your app> (private) and shared (every app, each write attributed) — see the state block",
 			"GET /manifest":    "full endpoint + parameter schemas when you need exact field names",
 			"GET /read":        "read one file as plaintext (server decodes base64). ?sha=1 returns the real sha for optimistic locking. Default raw on GitHub is leaner but returns empty sha.",
 			"POST /commit":     "whole-file write; pass expected_sha from /read?sha=1 for conflict-safe update (409 on mismatch); registered tokens get Source-App/Source-Device/Issue trailers written by the server (send issue=\"37\")",
@@ -192,4 +190,37 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, body)
+}
+
+// youBlock answers "who am I" from what the server resolved, never from what
+// the caller claims. An unregistered token has no app, and that is said
+// plainly instead of being papered over.
+func (s *server) youBlock(hash string, scope tokenScope, si sessionInfo) map[string]interface{} {
+	out := map[string]interface{}{
+		"scope":              string(scope),
+		"can_push":           scope == scopeRW,
+		"platforms":          map[string]bool{"github": s.cfg.GitHubToken != "", "gitee": s.cfg.GiteeToken != ""},
+		"protected_branches": s.cfg.ProtectedBranches,
+		"session":            si.sessionOrEmpty(),
+		"session_state":      si.State,
+		"how_to_mint":        "POST /session, then send the returned session_id as " + sessionHeader + " on every call",
+		"note":               "the app and device come from the token, so they are the same in every session of yours; a session only separates one conversation from the next",
+	}
+	src, registered := s.cfg.sourceForRequest(hash)
+	if !registered {
+		out["app"] = ""
+		out["device"] = nil
+		out["registered"] = false
+		out["branch_prefix"] = "unregistered: ask the operator to add your token hash to TOKEN_SOURCES_FILE"
+		out["hint"] = "this token has no registered source: you cannot create issues or pull requests, and you cannot mint a session. Ask the operator to add \"<sha256-hex> <app> [device]\" to the token sources file."
+		return out
+	}
+	out["app"] = src.App
+	out["device"] = src.Device
+	out["registered"] = true
+	// The exact stamp the server writes on issues/PRs, and the branch prefix
+	// #50 A1: agents need these to name branches correctly without guessing.
+	out["source_line"] = src.line()
+	out["branch_prefix"] = "agent/" + src.App + "/"
+	return out
 }
