@@ -22,7 +22,7 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | **1 代码空间** | 我怎么写代码 | ✅ 完成可用，冻结 | 本文「它怎么解决」「端点全景」 |
 | **2 服务器空间** | 我怎么操作机器 | 🟡 旧二进制四动作在线；**新二进制第 2 层已实现并本地验证**：`POST /ops/exec`、机器→角色表、独立端口、IP 白名单、限速告警 | [`docs/layer2-ops.md`](docs/layer2-ops.md) |
 | **3 协作体验** | 我怎么和别人协作 | 🟡 **新二进制第 3 层已实现并本地验证**：`/state` 键值记忆（shared / app 作用域、`expected_rev`、归档不删除）、`POST /claim` 原子认领、服务端自动追加的五类客观事件（其中 `state_written` 已端到端生效，其余等第 1 层接入） | [`docs/layer3-collab.md`](docs/layer3-collab.md) |
-| **4 记忆与知识** | 我怎么记住并传承 | ⬜ **设计稿已定、尚未实现**（issue #63）：`GET /recall` 字面检索、`shared/knowledge/` 只能追加、读时 `stale`；存储沿用新二进制的 `/state` | [`docs/layer4-memory.md`](docs/layer4-memory.md) |
+| **4 记忆与知识** | 我怎么记住并传承 | 🟡 **新二进制第 4 层已实现并本地验证**：`GET /recall` 字面检索（只返 snippet）、`shared/knowledge/` 与项目 notes 只能追加、读时 `stale`、`/about` 的 `memory` 块；存储沿用 `/state` | [`docs/layer4-memory.md`](docs/layer4-memory.md) |
 | **5 任务编排** | 我怎么干完活 | ⬜ 未来 | — |
 | **6 观测与自愈** | 我怎么知道自己干对了 | 🟡 种子：`status.py`、deploy 自回滚、双侧日志、告警 | 本文「告警」 |
 | **网页端（横切）** | 人怎么看见和管理 | ⬜ 接口已预留设计 | `docs/layered-architecture.md` 第五节 |
@@ -414,7 +414,7 @@ go test ./...
 - [ ] 第 0 层收口：**一 APP 一 Token**（现在按机器分发），权限从绑机器改为绑 APP 角色
 - [ ] 第 2 层收口：`agent-ops.sh` 按机器角色分支（代理机/部署机/开发机各开不同动作）
 - [ ] 第 3 层：APP 身份分清后，打通跨 APP 协作
-- [ ] 第 4 层：记忆浏览器（网页端切入点），`/ui/*` 接口已在设计文档占位
+- [ ] 第 4 层：记忆浏览器（网页端切入点），`/ui/*` 接口已在设计文档占位（新二进制的第 4 层数据面已实现，见层状态表）
 - [ ] 第 5 / 6 层：任务编排、观测自愈——等前面落地后按需要推进
 - [ ] MCP 层（官方 go-sdk，给支持 MCP 的桌面端 Agent 用）
 

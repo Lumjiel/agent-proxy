@@ -75,11 +75,50 @@ type stateRecord struct {
 	UpdatedBy stateActor      `json:"updated_by"`
 }
 
+// stateIndexEntry is what the store keeps in memory per key. ExpiresAt is
+// derived from the stored value's optional `expires_at` field (issue #63): it
+// lives only in the index, so knowing whether a value went stale never
+// rewrites or removes the value itself.
 type stateIndexEntry struct {
 	Rev       int
 	Bytes     int
 	UpdatedAt string
 	UpdatedBy stateActor
+	ExpiresAt time.Time
+	HasExpiry bool
+}
+
+// indexEntryOf builds the in-memory index entry for a record, including the
+// expiry derived from the value.
+func indexEntryOf(rec stateRecord, size int) stateIndexEntry {
+	e := stateIndexEntry{Rev: rec.Rev, Bytes: size, UpdatedAt: rec.UpdatedAt, UpdatedBy: rec.UpdatedBy}
+	if t, ok := expiryOf(rec.Value); ok {
+		e.ExpiresAt, e.HasExpiry = t, true
+	}
+	return e
+}
+
+// stale reports whether an entry's own expiry has passed. It is computed at
+// read time; the proxy runs no timers, so nothing is deleted or rewritten.
+func (e stateIndexEntry) stale(now time.Time) bool {
+	return e.HasExpiry && now.After(e.ExpiresAt)
+}
+
+// expiryOf reads the optional `expires_at` (RFC3339) of a stored value.
+// Only an object can carry it; an array value (an append-only log or a
+// knowledge topic) never goes stale as a whole.
+func expiryOf(raw json.RawMessage) (time.Time, bool) {
+	var v struct {
+		ExpiresAt string `json:"expires_at"`
+	}
+	if json.Unmarshal(raw, &v) != nil || v.ExpiresAt == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, v.ExpiresAt)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 type stateStore struct {
@@ -180,7 +219,7 @@ func (st *stateStore) load() error {
 		if st.idx[scope] == nil {
 			st.idx[scope] = map[string]stateIndexEntry{}
 		}
-		st.idx[scope][key] = stateIndexEntry{Rev: rec.Rev, Bytes: len(data), UpdatedAt: rec.UpdatedAt, UpdatedBy: rec.UpdatedBy}
+		st.idx[scope][key] = indexEntryOf(rec, len(data))
 		st.bytes[scope] += int64(len(data))
 		return nil
 	})
@@ -320,7 +359,7 @@ func (st *stateStore) putLocked(rec stateRecord) (stateRecord, error) {
 	if st.idx[rec.Scope] == nil {
 		st.idx[rec.Scope] = map[string]stateIndexEntry{}
 	}
-	st.idx[rec.Scope][rec.Key] = stateIndexEntry{Rev: rec.Rev, Bytes: rec.Bytes, UpdatedAt: rec.UpdatedAt, UpdatedBy: rec.UpdatedBy}
+	st.idx[rec.Scope][rec.Key] = indexEntryOf(rec, len(data))
 	st.bytes[rec.Scope] = st.bytes[rec.Scope] - prevBytes + int64(rec.Bytes)
 	return rec, nil
 }

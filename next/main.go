@@ -2,9 +2,9 @@
 //
 // This binary is the replacement for the current agent-proxy, not a companion:
 // same port, same path, no coexistence. It implements layer 0 (identity),
-// layer 2 (server space) and layer 3 (collaboration); layers 1 and 4 land in
-// later builds, which is why unknown paths answer 404 with "not implemented in
-// this build" instead of pretending to be a gateway.
+// layer 2 (server space), layer 3 (collaboration) and layer 4 (memory);
+// layer 1 lands in a later build, which is why unknown paths answer 404 with
+// "not implemented in this build" instead of pretending to be a gateway.
 package main
 
 import (
@@ -49,6 +49,8 @@ func (s *server) mainRoutes() http.Handler {
 			s.handleAbout(w, r)
 		case "/state":
 			s.requireIdentity(s.handleState)(w, r)
+		case "/recall":
+			s.requireIdentity(s.handleRecall)(w, r)
 		case "/claim":
 			s.requireIdentity(s.handleClaim)(w, r)
 		default:
@@ -109,7 +111,7 @@ func (s *server) handleUnknown(w http.ResponseWriter, r *http.Request) {
 		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusNotFound, "unknown path")
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error":      "not implemented in this build",
-			"why":        "this build ships layers 0, 2 and 3; layers 1 and 4 land in later builds",
+			"why":        "this build ships layers 0, 2, 3 and 4; layer 1 lands in a later build",
 			"see":        "GET /about lists what exists today",
 			"request_id": rid,
 		})

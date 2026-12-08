@@ -24,6 +24,27 @@ type stateWriteReq struct {
 	ExpectedRev *int             `json:"expected_rev"`
 }
 
+// stateView is a stored record plus the read-time `stale` flag (issue #63).
+// The embedded record keeps the JSON shape of /state unchanged.
+type stateView struct {
+	stateRecord
+	Stale bool `json:"stale"`
+}
+
+// appendOnlyKey reports whether a key may only grow: shared knowledge topics
+// and a project's notes. A non-admin PUT over them would let one APP silently
+// rewrite what others contributed, so the proxy refuses it (issue #63).
+func appendOnlyKey(scope, key string) bool {
+	if scope != stateSharedScope {
+		return false
+	}
+	if key == "knowledge" || strings.HasPrefix(key, "knowledge/") {
+		return true
+	}
+	segs := strings.Split(key, "/")
+	return len(segs) >= 4 && segs[0] == "project" && segs[3] == "notes"
+}
+
 func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	rid, _ := r.Context().Value(ridKey{}).(string)
 	id, _ := identityFrom(r.Context())
@@ -97,7 +118,11 @@ func (s *server) stateGet(w http.ResponseWriter, rid string, id identity, scope,
 		}
 		s.audit(rid, id.App, "GET", "/state/"+scope+"/"+key, http.StatusOK,
 			fmt.Sprintf("state bytes=%d rev=%d", rec.Bytes, rec.Rev))
-		writeJSON(w, http.StatusOK, rec)
+		stale := false
+		if t, ok := expiryOf(rec.Value); ok {
+			stale = time.Now().UTC().After(t)
+		}
+		writeJSON(w, http.StatusOK, stateView{stateRecord: rec, Stale: stale})
 		return
 	}
 	keys, entries, err := s.state.list(scope, prefix)
@@ -106,11 +131,13 @@ func (s *server) stateGet(w http.ResponseWriter, rid string, id identity, scope,
 		return
 	}
 	out := make([]map[string]interface{}, 0, len(keys))
+	now := time.Now().UTC()
 	for i, k := range keys {
 		e := entries[i]
 		out = append(out, map[string]interface{}{
 			"key": k, "rev": e.Rev, "bytes": e.Bytes,
 			"updated_at": e.UpdatedAt, "updated_by": e.UpdatedBy,
+			"stale": e.stale(now),
 		})
 	}
 	s.audit(rid, id.App, "GET", "/state/"+scope, http.StatusOK, fmt.Sprintf("state list prefix=%q count=%d", prefix, len(out)))
@@ -151,6 +178,20 @@ func (s *server) stateWrite(w http.ResponseWriter, rid string, id identity, scop
 		})
 		return
 	}
+	// Shared knowledge and project notes may only grow (issue #63). Replacing
+	// them wholesale would let one APP erase what others contributed.
+	if method == http.MethodPut && id.Cap != capAdmin && appendOnlyKey(scope, key) {
+		s.audit(rid, id.App, method, "/state/"+scope+"/"+key, http.StatusForbidden, "append-only key replaced by a non-admin")
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"error":      "this key is append-only",
+			"scope":      scope,
+			"key":        key,
+			"how":        "POST /state to append an entry; only an admin token may PUT (replace) this key",
+			"request_id": rid,
+		})
+		return
+	}
+
 	// An operator can lock a self-reported profile: once `locked: true` is in
 	// the stored value, only admin may change it (issue #61, apps/<app>).
 	if found && id.Cap != capAdmin && valueLocked(prev.Value) {

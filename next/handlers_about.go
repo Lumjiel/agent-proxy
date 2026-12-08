@@ -41,7 +41,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"service": "agent-proxy",
-		"layer":   "0 identity (#59) + 2 server space (#60) + 3 collaboration (#61); layers 1 and 4 land in later builds",
+		"layer":   "0 identity (#59) + 2 server space (#60) + 3 collaboration (#61) + 4 memory (#63); layer 1 lands in a later build",
 		"what_it_is": "A self-hosted credential broker. An APP holds one token for this server; the server holds the " +
 			"real GitHub/Gitee credentials and injects them. The APP never sees them.",
 		"you": you,
@@ -65,6 +65,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"GET /health":                "liveness + version + registered APP count",
 			"GET /about":                 "this document",
 			"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
+			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
 			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
 			"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
 			"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
@@ -98,6 +99,8 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"claims":               s.claimSummary(),
 			"events":               "the server appends objective events to shared/project/<owner>/<repo>/log-<YYYYMM> by itself; you do not write them",
 		},
+
+		"memory": s.memoryBlock(id.App),
 
 		"registered_apps": s.reg.apps(),
 		"request_id":      rid,
