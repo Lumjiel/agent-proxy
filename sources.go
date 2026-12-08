@@ -286,6 +286,42 @@ func stampIssueSource(body interface{}, src sourceIdentity) {
 	}
 }
 
+// githubIssueCommentRe matches GitHub's comment-creation path exactly. A pull
+// request is an issue for this API, so the same path also covers comments on
+// a PR.
+var githubIssueCommentRe = regexp.MustCompile(`^/repos/[^/]+/[^/]+/issues/[0-9]+/comments$`)
+
+// isIssueCommentCreatePath reports whether a /proxy call creates a comment.
+// Gitee's lives at the owner level with the repo in params (see
+// rewriteGiteeIssuePath), so after the rewrite both platforms funnel through a
+// shape this covers. Gitee issue numbers are alphanumeric (IL0PC0), GitHub's
+// are numeric.
+func isIssueCommentCreatePath(platform, path string) bool {
+	if platform == "github" {
+		return githubIssueCommentRe.MatchString(path)
+	}
+	return regexp.MustCompile(`^/repos/[^/]+/issues/[^/]+/comments$`).MatchString(path)
+}
+
+// stampCommentSource writes the server-resolved attribution into a comment
+// body (issue #51). A comment is how an agent records an approval, so who
+// wrote it has to be the server's answer rather than the caller's claim — the
+// same rule issue bodies follow. Comments carry no labels, so nothing else is
+// touched; a body that is not a JSON object passes through untouched.
+func stampCommentSource(body interface{}, src sourceIdentity) {
+	m, ok := body.(map[string]interface{})
+	if !ok {
+		return
+	}
+	text, _ := m["body"].(string)
+	text = stripSourceLine(text)
+	if strings.TrimSpace(text) == "" {
+		m["body"] = src.line()
+		return
+	}
+	m["body"] = src.line() + "\n\n" + text
+}
+
 // ---- commit trailers (issue #37) ----
 //
 // The protocol used to leave the trailer to the agent: AGENTS.md asked for

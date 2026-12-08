@@ -139,6 +139,16 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		prSrc = &src
 	}
 
+	// A comment is how an agent records an approval (issue #51), so it gets
+	// the same server-resolved attribution an issue body gets. Unregistered
+	// tokens are not refused here: their comments simply carry no source line,
+	// and the protocol gate does not count them.
+	if method == http.MethodPost && isIssueCommentCreatePath(req.Platform, req.Path) {
+		if src, registered := s.cfg.sourceForRequest(hash); registered {
+			stampCommentSource(req.Body, src)
+		}
+	}
+
 	u, err := url.Parse(base + req.Path)
 	if err != nil {
 		writeErrID(w, rid, http.StatusBadRequest, "bad path: "+err.Error())
