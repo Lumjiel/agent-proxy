@@ -42,6 +42,10 @@ type server struct {
 func (s *server) mainRoutes() http.Handler {
 	return s.guarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Agent-Proxy-Api", apiVersion)
+		if r.URL.Path == "/git" || strings.HasPrefix(r.URL.Path, "/git/") {
+			s.handleGit(w, r) // own auth: git's 401 challenge cannot pass a 403 wrapper
+			return
+		}
 		switch r.URL.Path {
 		case "/health":
 			s.handleHealth(w, r)
@@ -53,6 +57,16 @@ func (s *server) mainRoutes() http.Handler {
 			s.requireIdentity(s.handleRecall)(w, r)
 		case "/claim":
 			s.requireIdentity(s.handleClaim)(w, r)
+		case "/read":
+			s.requireIdentity(s.handleRead)(w, r)
+		case "/commit":
+			s.requireIdentity(s.handleCommit)(w, r)
+		case "/append":
+			s.requireIdentity(s.handleAppend)(w, r)
+		case "/batch-read":
+			s.requireIdentity(s.handleBatchRead)(w, r)
+		case "/proxy":
+			s.requireIdentity(s.handleProxy)(w, r)
 		default:
 			s.handleUnknown(w, r)
 		}
@@ -66,7 +80,9 @@ func (s *server) opsRoutes() http.Handler {
 		w.Header().Set("X-Agent-Proxy-Api", apiVersion)
 		switch {
 		case r.URL.Path == "/ops/exec":
-			s.requireCapabilities([]capability{capOPS, capAdmin}, s.handleOpsExec)(w, r)
+			// Machine-level authority comes from roles (checked inside), so a
+			// registered APP with any capability may try; the role check decides.
+			s.requireIdentity(s.handleOpsExec)(w, r)
 		case r.URL.Path == "/admin/token/issue":
 			s.requireCapability(capAdmin, s.handleTokenIssue)(w, r)
 		case r.URL.Path == "/admin/token/revoke":
