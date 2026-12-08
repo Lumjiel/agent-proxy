@@ -2,12 +2,16 @@
 //
 // One line per APP, one token per APP, permanent until revoked:
 //
-//	<sha256-hex> <app> <capability> <roles...>
+//	<sha256-hex> <app> <capability> [roles...] [cidr...]
 //
 // The token plaintext never appears here — only its sha256. An APP's
-// capability (ro / rw / ops / admin) and its roles are the whole of its
-// authority; machines are not named in this file at all (issue #60 binds
-// roles to machines on the other side).
+// capability (ro / rw / ops / admin), its roles and its optional source-IP
+// allowlist are the whole of its authority; machines are not named in this
+// file at all (issue #60 binds roles to machines on the other side).
+//
+// Roles and CIDRs share the trailing fields because they cannot be confused:
+// a role is lowercase words joined by hyphens, a CIDR always contains a dot
+// or a colon. No allowlist means "any source address".
 package main
 
 import (
@@ -15,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,16 +52,41 @@ func validCapability(c string) bool {
 // trail, so nothing a client could smuggle through is allowed.
 var appRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
-// roleRe has the same shape as an APP name. The role vocabulary itself is
-// deliberately open in this layer (issue #59): layer 2 decides what roles
-// mean, this layer only carries them.
+// roleRe has the same shape as an APP name. The vocabulary itself is layer
+// 2's (issue #60) and is closed: proxy, deploy, sandbox. An unknown role
+// would grant nothing while looking like it grants something, so it is
+// refused at load time.
 var roleRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
-// identity is who is behind a token, resolved by the server.
+func knownRole(r string) bool { return knownRoles[r] }
+
+// identity is who is behind a token, resolved by the server. Allow is empty
+// for "no source restriction"; a non-empty list is a closed set of CIDRs
+// (issue #60 §5).
 type identity struct {
 	App   string
 	Cap   capability
 	Roles []string
+	Allow []string
+}
+
+// allowsAddr reports whether a source address passes this APP's allowlist.
+// An empty list allows everything: the allowlist is opt-in per APP.
+func (i identity) allowsAddr(addr netip.Addr) bool {
+	if len(i.Allow) == 0 {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, c := range i.Allow {
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			continue
+		}
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (i identity) hasRole(role string) bool {
@@ -119,15 +149,26 @@ func parseRegistry(data []byte) ([]registryEntry, error) {
 		if !validCapability(capab) {
 			return nil, fmt.Errorf("line %d: capability must be one of ro, rw, ops, admin (got %q)", lineNo, f[2])
 		}
-		var roles []string
-		seenRole := map[string]bool{}
-		for _, r := range f[3:] {
-			if !roleRe.MatchString(r) {
-				return nil, fmt.Errorf("line %d: role must be lowercase words joined by single hyphens (got %q)", lineNo, r)
+		var roles, allow []string
+		seenRole, seenAllow := map[string]bool{}, map[string]bool{}
+		for _, fld := range f[3:] {
+			if roleRe.MatchString(fld) {
+				if !knownRole(fld) {
+					return nil, fmt.Errorf("line %d: unknown role %q (layer 2 defines proxy, deploy, sandbox)", lineNo, fld)
+				}
+				if !seenRole[fld] {
+					seenRole[fld] = true
+					roles = append(roles, fld)
+				}
+				continue
 			}
-			if !seenRole[r] {
-				seenRole[r] = true
-				roles = append(roles, r)
+			cidr, err := normalizeCIDR(fld)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %q is neither a role (lowercase words joined by single hyphens) nor a CIDR: %v", lineNo, fld, err)
+			}
+			if !seenAllow[cidr] {
+				seenAllow[cidr] = true
+				allow = append(allow, cidr)
 			}
 		}
 		if prev, dup := seenApp[app]; dup {
@@ -137,7 +178,7 @@ func parseRegistry(data []byte) ([]registryEntry, error) {
 			return nil, fmt.Errorf("line %d: this token hash is already registered on line %d", lineNo, prev)
 		}
 		seenApp[app], seenHash[h] = lineNo, lineNo
-		out = append(out, registryEntry{Hash: h, identity: identity{App: app, Cap: capability(capab), Roles: roles}, Line: lineNo})
+		out = append(out, registryEntry{Hash: h, identity: identity{App: app, Cap: capability(capab), Roles: roles, Allow: allow}, Line: lineNo})
 	}
 	return out, nil
 }
@@ -233,7 +274,7 @@ func (r *registry) apps() []string {
 
 // add registers a new APP and returns its token hash. The file is rewritten
 // atomically; a duplicate app or hash is refused without touching the file.
-func (r *registry) add(app string, capab capability, roles []string, hash string) error {
+func (r *registry) add(app string, capab capability, roles, allow []string, hash string) error {
 	if !appRe.MatchString(app) {
 		return fmt.Errorf("app must be lowercase words joined by single hyphens (got %q)", app)
 	}
@@ -241,6 +282,10 @@ func (r *registry) add(app string, capab capability, roles []string, hash string
 		return fmt.Errorf("capability must be one of ro, rw, ops, admin (got %q)", capab)
 	}
 	clean, err := cleanRoles(roles)
+	if err != nil {
+		return err
+	}
+	cleanAllow, err := cleanAllowlist(allow)
 	if err != nil {
 		return err
 	}
@@ -252,7 +297,7 @@ func (r *registry) add(app string, capab capability, roles []string, hash string
 	if _, dup := r.byHash[hash]; dup {
 		return errors.New("this token hash is already registered")
 	}
-	e := registryEntry{Hash: hash, identity: identity{App: app, Cap: capab, Roles: clean}}
+	e := registryEntry{Hash: hash, identity: identity{App: app, Cap: capab, Roles: clean, Allow: cleanAllow}}
 	next := append(append([]registryEntry{}, r.order...), e)
 	if err := r.writeLocked(next); err != nil {
 		return err
@@ -297,9 +342,48 @@ func cleanRoles(roles []string) ([]string, error) {
 		if !roleRe.MatchString(r) {
 			return nil, fmt.Errorf("role must be lowercase words joined by single hyphens (got %q)", r)
 		}
+		if !knownRole(r) {
+			return nil, fmt.Errorf("unknown role %q (layer 2 defines proxy, deploy, sandbox)", r)
+		}
 		if !seen[r] {
 			seen[r] = true
 			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// normalizeCIDR accepts "10.0.0.0/8", "10.0.0.5" (a single host) and the
+// IPv6 forms, and returns the canonical prefix so equal entries compare equal.
+func normalizeCIDR(v string) (string, error) {
+	if p, err := netip.ParsePrefix(v); err == nil {
+		return p.Masked().String(), nil
+	}
+	if a, err := netip.ParseAddr(v); err == nil {
+		bits := 32
+		if a.Is6() {
+			bits = 128
+		}
+		return netip.PrefixFrom(a.Unmap(), bits).String(), nil
+	}
+	return "", fmt.Errorf("not an address or CIDR")
+}
+
+func cleanAllowlist(allow []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, v := range allow {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		cidr, err := normalizeCIDR(v)
+		if err != nil {
+			return nil, fmt.Errorf("allow entry %q: %v", v, err)
+		}
+		if !seen[cidr] {
+			seen[cidr] = true
+			out = append(out, cidr)
 		}
 	}
 	return out, nil
@@ -309,7 +393,7 @@ func cleanRoles(roles []string) ([]string, error) {
 func (r *registry) writeLocked(entries []registryEntry) error {
 	var b strings.Builder
 	b.WriteString("# agent-proxy APP registry — one token per app\n")
-	b.WriteString("# <sha256-hex> <app> <capability> [roles...]\n")
+	b.WriteString("# <sha256-hex> <app> <capability> [roles...] [cidr...]\n")
 	for _, e := range entries {
 		b.WriteString(e.Hash)
 		b.WriteString(" ")
@@ -319,6 +403,10 @@ func (r *registry) writeLocked(entries []registryEntry) error {
 		for _, role := range e.Roles {
 			b.WriteString(" ")
 			b.WriteString(role)
+		}
+		for _, cidr := range e.Allow {
+			b.WriteString(" ")
+			b.WriteString(cidr)
 		}
 		b.WriteString("\n")
 	}

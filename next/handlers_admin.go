@@ -14,6 +14,9 @@ type issueRequest struct {
 	App        string   `json:"app"`
 	Capability string   `json:"capability"`
 	Roles      []string `json:"roles"`
+	// Allow is an optional source-IP allowlist (issue #60 §5). Empty means
+	// "any source address"; a non-empty list is a closed set of CIDRs.
+	Allow []string `json:"allow"`
 }
 
 type revokeRequest struct {
@@ -48,7 +51,7 @@ func (s *server) handleTokenIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := hashToken(tok)
-	if err := s.reg.add(req.App, capability(req.Capability), req.Roles, hash); err != nil {
+	if err := s.reg.add(req.App, capability(req.Capability), req.Roles, req.Allow, hash); err != nil {
 		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusConflict, err.Error())
 		writeErrID(w, rid, http.StatusConflict, err.Error())
 		return
@@ -60,6 +63,7 @@ func (s *server) handleTokenIssue(w http.ResponseWriter, r *http.Request) {
 		"app":        req.App,
 		"capability": string(stored.Cap),
 		"roles":      rolesOrEmpty(stored.Roles),
+		"allow":      rolesOrEmpty(stored.Allow),
 		"token":      tok,
 		"token_fp":   fingerprint(hash),
 		"shown_once": "this is the only time the token is returned; the server stores only its sha256. " +

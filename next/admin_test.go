@@ -8,9 +8,9 @@ import (
 )
 
 func TestIssuedTokenWorksAndIsNeverStoredInPlaintext(t *testing.T) {
-	s, ts, admin := newTestServer(t)
+	s, ts, ops, admin := newTestServer(t)
 
-	status, out := call(t, ts, http.MethodPost, "/admin/token/issue", admin,
+	status, out := call(t, ops, http.MethodPost, "/admin/token/issue", admin,
 		map[string]interface{}{"app": "personal-agent", "capability": "rw", "roles": []string{"deploy"}})
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body %v)", status, out)
@@ -42,7 +42,7 @@ func TestIssuedTokenWorksAndIsNeverStoredInPlaintext(t *testing.T) {
 }
 
 func TestIssueRejectsBadInput(t *testing.T) {
-	_, ts, admin := newTestServer(t)
+	_, _, ops, admin := newTestServer(t)
 
 	cases := []struct {
 		name string
@@ -56,7 +56,7 @@ func TestIssueRejectsBadInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			status, out := call(t, ts, http.MethodPost, "/admin/token/issue", admin, tc.body)
+			status, out := call(t, ops, http.MethodPost, "/admin/token/issue", admin, tc.body)
 			if status != tc.want {
 				t.Errorf("status = %d, want %d (body %v)", status, tc.want, out)
 			}
@@ -64,8 +64,8 @@ func TestIssueRejectsBadInput(t *testing.T) {
 	}
 
 	// One token per APP: a second issue for the same app is refused.
-	issueApp(t, ts, admin, "personal-agent", "rw")
-	status, _ := call(t, ts, http.MethodPost, "/admin/token/issue", admin,
+	issueApp(t, ops, admin, "personal-agent", "rw")
+	status, _ := call(t, ops, http.MethodPost, "/admin/token/issue", admin,
 		map[string]interface{}{"app": "personal-agent", "capability": "rw"})
 	if status != http.StatusConflict {
 		t.Errorf("second token for the same app: status = %d, want 409", status)
@@ -73,13 +73,13 @@ func TestIssueRejectsBadInput(t *testing.T) {
 }
 
 func TestRevokeStopsTheTokenForEveryCall(t *testing.T) {
-	_, ts, admin := newTestServer(t)
-	tok := issueApp(t, ts, admin, "personal-agent", "rw")
+	_, ts, ops, admin := newTestServer(t)
+	tok := issueApp(t, ops, admin, "personal-agent", "rw")
 
 	if status, _ := call(t, ts, http.MethodGet, "/state", tok, nil); status != http.StatusNotFound {
 		t.Fatalf("before revoke: status = %d, want 404 (registered but unserved path)", status)
 	}
-	status, out := call(t, ts, http.MethodPost, "/admin/token/revoke", admin,
+	status, out := call(t, ops, http.MethodPost, "/admin/token/revoke", admin,
 		map[string]interface{}{"app": "personal-agent"})
 	if status != http.StatusOK {
 		t.Fatalf("revoke: status = %d, want 200 (body %v)", status, out)
@@ -98,15 +98,15 @@ func TestRevokeStopsTheTokenForEveryCall(t *testing.T) {
 		t.Errorf("after revoke /about still reports the app as registered: %v", you)
 	}
 
-	if status, _ := call(t, ts, http.MethodPost, "/admin/token/revoke", admin,
+	if status, _ := call(t, ops, http.MethodPost, "/admin/token/revoke", admin,
 		map[string]interface{}{"app": "personal-agent"}); status != http.StatusNotFound {
 		t.Errorf("revoking twice: status = %d, want 404", status)
 	}
 }
 
 func TestRevokeNeedsAnApp(t *testing.T) {
-	_, ts, admin := newTestServer(t)
-	if status, _ := call(t, ts, http.MethodPost, "/admin/token/revoke", admin,
+	_, _, ops, admin := newTestServer(t)
+	if status, _ := call(t, ops, http.MethodPost, "/admin/token/revoke", admin,
 		map[string]interface{}{}); status != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", status)
 	}

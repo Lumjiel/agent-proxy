@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +30,8 @@ func TestParseRegistryRejectsBadLinesWithLineNumbers(t *testing.T) {
 		{"non-hex hash", strings.Repeat("z", 64) + " app rw\n", "line 1: token hash"},
 		{"bad app", goodHash + " App_Name rw\n", "line 1: app must be"},
 		{"bad capability", goodHash + " app root\n", "line 1: capability must be"},
-		{"bad role", goodHash + " app rw Deploy_All\n", "line 1: role must be"},
+		{"bad role", goodHash + " app rw Deploy_All\n", "line 1: \"Deploy_All\" is neither a role"},
+		{"unknown role", goodHash + " app rw root\n", "line 1: unknown role \"root\""},
 		{"duplicate app", goodHash + " app rw\n" + strings.Repeat("a", 64) + " app rw\n", "line 2: app \"app\" is already registered on line 1"},
 		{"duplicate hash", goodHash + " app rw\n" + goodHash + " other rw\n", "line 2: this token hash is already registered"},
 	}
@@ -82,7 +84,7 @@ func TestAddWritesTheFileAndTheTokenWorks(t *testing.T) {
 		t.Fatalf("loadRegistry: %v", err)
 	}
 	tok := "plain-token"
-	if err := r.add("personal-agent", capRW, []string{"deploy"}, hashToken(tok)); err != nil {
+	if err := r.add("personal-agent", capRW, []string{"deploy"}, nil, hashToken(tok)); err != nil {
 		t.Fatalf("add: %v", err)
 	}
 	id, ok := r.lookup(hashToken(tok))
@@ -119,24 +121,24 @@ func TestAddRefusesDuplicatesWithoutTouchingTheFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "apps.registry")
 	r, _ := loadRegistry(path)
-	if err := r.add("app-one", capRO, nil, hashToken("t1")); err != nil {
+	if err := r.add("app-one", capRO, nil, nil, hashToken("t1")); err != nil {
 		t.Fatalf("add: %v", err)
 	}
 	before, _ := os.ReadFile(path)
 
-	if err := r.add("app-one", capRW, nil, hashToken("t2")); err == nil {
+	if err := r.add("app-one", capRW, nil, nil, hashToken("t2")); err == nil {
 		t.Error("a second token for the same app was accepted")
 	}
-	if err := r.add("app-two", capRW, nil, hashToken("t1")); err == nil {
+	if err := r.add("app-two", capRW, nil, nil, hashToken("t1")); err == nil {
 		t.Error("a duplicate token hash was accepted")
 	}
-	if err := r.add("Bad_App", capRW, nil, hashToken("t3")); err == nil {
+	if err := r.add("Bad_App", capRW, nil, nil, hashToken("t3")); err == nil {
 		t.Error("an invalid app name was accepted")
 	}
-	if err := r.add("app-three", "root", nil, hashToken("t3")); err == nil {
+	if err := r.add("app-three", "root", nil, nil, hashToken("t3")); err == nil {
 		t.Error("an invalid capability was accepted")
 	}
-	if err := r.add("app-three", capRW, []string{"Bad_Role"}, hashToken("t3")); err == nil {
+	if err := r.add("app-three", capRW, []string{"Bad_Role"}, nil, hashToken("t3")); err == nil {
 		t.Error("an invalid role was accepted")
 	}
 
@@ -151,7 +153,7 @@ func TestRemoveStopsTheTokenImmediately(t *testing.T) {
 	path := filepath.Join(dir, "apps.registry")
 	r, _ := loadRegistry(path)
 	hash := hashToken("t1")
-	if err := r.add("app-one", capRW, nil, hash); err != nil {
+	if err := r.add("app-one", capRW, nil, nil, hash); err != nil {
 		t.Fatalf("add: %v", err)
 	}
 	if _, err := r.remove("app-one"); err != nil {
@@ -180,4 +182,13 @@ func TestReloadKeepsTheRunningTableOnAParseError(t *testing.T) {
 	if _, ok := r.entry("app-one"); !ok {
 		t.Error("a failed reload dropped the running table; a typo must not lock everyone out")
 	}
+}
+
+func mustAddr(t *testing.T, s string) netip.Addr {
+	t.Helper()
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		t.Fatalf("parse %q: %v", s, err)
+	}
+	return a
 }

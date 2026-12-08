@@ -41,7 +41,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"service": "agent-proxy",
-		"layer":   "0 identity (issue #59); layers 1-4 land in later builds",
+		"layer":   "0 identity (#59) + 2 server space (#60); layers 1, 3 and 4 land in later builds",
 		"what_it_is": "A self-hosted credential broker. An APP holds one token for this server; the server holds the " +
 			"real GitHub/Gitee credentials and injects them. The APP never sees them.",
 		"you": you,
@@ -64,9 +64,19 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		"endpoints": map[string]string{
 			"GET /health":              "liveness + version + registered APP count",
 			"GET /about":               "this document",
-			"POST /admin/token/issue":  "admin only: mint an APP token; the plaintext is returned exactly once",
-			"POST /admin/token/revoke": "admin only: drop an APP; its token stops working immediately",
+			"POST /ops/exec":           "ops/admin, on the ops listener: run one command on one machine",
+			"POST /admin/token/issue":  "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
+			"POST /admin/token/revoke": "admin only, ops listener: drop an APP; its token stops working immediately",
 			"/ui/*":                    "reserved for the operator console; returns 501 in this build",
+		},
+
+		"ops": map[string]interface{}{
+			"listener": "POST /ops/exec, /admin/* and /ui/* are served on a separate port; the main port does not have them",
+			"call":     `{"host": "gy-1", "cmd": "systemctl status sing-box", "timeout": 120}`,
+			"returns":  "exit_code, stdout, stderr, duration_ms, truncated, timed_out",
+			"limits":   "one command per call, timeout <= 600s, no interactive stdin, 1 MiB of output per stream",
+			"boundary": "your roles decide which machines you may touch; what the command may do is decided on the machine (system user + sudo), not here",
+			"machines": machineList(s.hosts.list()),
 		},
 
 		"iron_rules": []string{
@@ -78,6 +88,16 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		"registered_apps": s.reg.apps(),
 		"request_id":      rid,
 	})
+}
+
+// machineList renders the machine table for /about: alias + role only. The
+// address and the SSH user are the proxy's business, not the caller's.
+func machineList(ms []machine) []map[string]string {
+	out := make([]map[string]string, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, map[string]string{"host": m.Alias, "role": m.Role})
+	}
+	return out
 }
 
 func rolesOrEmpty(r []string) []string {

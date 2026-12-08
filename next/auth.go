@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 )
 
@@ -74,14 +75,19 @@ func (s *server) authenticate(r *http.Request) (identity, string, bool) {
 // bare 401 that reads like "your token expired, retry".
 func (s *server) requireIdentity(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		rid := newRequestID()
+		src := clientIP(r, s.cfg.TrustXFF)
+
 		id, hash, ok := s.authenticate(r)
 		if !ok {
-			rid := newRequestID()
 			fp := "-"
 			if hash != "" {
 				fp = fingerprint(hash)
+				// Only a presented credential counts: git's first request
+				// carries none while it waits for the challenge.
+				s.guard.fail(r, fp, "unregistered token")
 			}
-			s.audit(rid, "", r.Method, r.URL.Path, http.StatusForbidden, "unregistered-token fp="+fp)
+			s.audit(rid, "", r.Method, r.URL.Path, http.StatusForbidden, "unregistered-token fp="+fp+" src="+src)
 			writeJSON(w, http.StatusForbidden, map[string]interface{}{
 				"error":      "this token is not registered as an APP",
 				"why":        "every capability in this service belongs to a registered APP; an unknown token gets nothing",
@@ -91,30 +97,59 @@ func (s *server) requireIdentity(next http.HandlerFunc) http.HandlerFunc {
 			})
 			return
 		}
-		rid := newRequestID()
+
+		if addr, err := netip.ParseAddr(src); err == nil && !id.allowsAddr(addr) {
+			s.guard.fail(r, fingerprint(hash), "source address outside the allowlist")
+			s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusForbidden, "ip-not-allowed src="+src)
+			writeJSON(w, http.StatusForbidden, map[string]interface{}{
+				"error":      "this APP may not be used from this source address",
+				"app":        id.App,
+				"source":     src,
+				"allow":      rolesOrEmpty(id.Allow),
+				"how":        "the operator set a source-IP allowlist for this APP; run from an allowed network or ask them to widen it",
+				"request_id": rid,
+			})
+			return
+		}
+
 		ctx := context.WithValue(r.Context(), identityKey{}, id)
 		ctx = context.WithValue(ctx, ridKey{}, rid)
 		next(w, r.WithContext(ctx))
 	}
 }
 
-// requireCapability is requireIdentity plus a capability check.
-func (s *server) requireCapability(c capability, next http.HandlerFunc) http.HandlerFunc {
+// requireCapabilities is requireIdentity plus a capability check against a
+// set. /ops needs ops or admin; /admin needs admin only.
+func (s *server) requireCapabilities(allowed []capability, next http.HandlerFunc) http.HandlerFunc {
 	return s.requireIdentity(func(w http.ResponseWriter, r *http.Request) {
 		id, _ := identityFrom(r.Context())
-		if id.Cap != c {
-			rid, _ := r.Context().Value(ridKey{}).(string)
-			s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusForbidden, "capability "+string(id.Cap)+" < "+string(c))
-			writeJSON(w, http.StatusForbidden, map[string]interface{}{
-				"error":      fmt.Sprintf("this call needs the %q capability; you are %q", c, id.Cap),
-				"app":        id.App,
-				"capability": string(id.Cap),
-				"request_id": rid,
-			})
-			return
+		for _, c := range allowed {
+			if id.Cap == c {
+				next(w, r)
+				return
+			}
 		}
-		next(w, r)
+		rid, _ := r.Context().Value(ridKey{}).(string)
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusForbidden, "capability "+string(id.Cap)+" not in "+capList(allowed))
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"error":      fmt.Sprintf("this call needs one of %s; you are %q", capList(allowed), id.Cap),
+			"app":        id.App,
+			"capability": string(id.Cap),
+			"request_id": rid,
+		})
 	})
+}
+
+func (s *server) requireCapability(c capability, next http.HandlerFunc) http.HandlerFunc {
+	return s.requireCapabilities([]capability{c}, next)
+}
+
+func capList(caps []capability) string {
+	names := make([]string, 0, len(caps))
+	for _, c := range caps {
+		names = append(names, string(c))
+	}
+	return strings.Join(names, ", ")
 }
 
 // readJSONBody decodes a JSON body with a size limit, so an oversized body is

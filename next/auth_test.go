@@ -28,7 +28,7 @@ func TestTokenIsReadFromTheHeaderOnly(t *testing.T) {
 }
 
 func TestAboutAnswersAnUnregisteredTokenAndSaysSo(t *testing.T) {
-	_, ts, _ := newTestServer(t)
+	_, ts, _, _ := newTestServer(t)
 
 	status, out := call(t, ts, http.MethodGet, "/about", "stranger", nil)
 	if status != http.StatusOK {
@@ -47,8 +47,8 @@ func TestAboutAnswersAnUnregisteredTokenAndSaysSo(t *testing.T) {
 }
 
 func TestAboutReportsTheServerResolvedIdentity(t *testing.T) {
-	_, ts, admin := newTestServer(t)
-	tok := issueApp(t, ts, admin, "personal-agent", "rw", "deploy", "proxy")
+	_, ts, ops, admin := newTestServer(t)
+	tok := issueApp(t, ops, admin, "personal-agent", "rw", "deploy", "proxy")
 
 	_, out := call(t, ts, http.MethodGet, "/about", tok, nil)
 	you, _ := out["you"].(map[string]interface{})
@@ -70,12 +70,12 @@ func TestAboutReportsTheServerResolvedIdentity(t *testing.T) {
 }
 
 func TestAdminCallsNeedTheAdminCapability(t *testing.T) {
-	_, ts, admin := newTestServer(t)
-	rw := issueApp(t, ts, admin, "personal-agent", "rw")
-	ops := issueApp(t, ts, admin, "deploy-bot", "ops")
+	_, ts, ops, admin := newTestServer(t)
+	rw := issueApp(t, ops, admin, "personal-agent", "rw")
+	opsTok := issueApp(t, ops, admin, "deploy-bot", "ops")
 
-	for _, tok := range []string{rw, ops, "stranger", ""} {
-		status, out := call(t, ts, http.MethodPost, "/admin/token/issue", tok,
+	for _, tok := range []string{rw, opsTok, "stranger", ""} {
+		status, out := call(t, ops, http.MethodPost, "/admin/token/issue", tok,
 			map[string]interface{}{"app": "new-app", "capability": "ro"})
 		if status != http.StatusForbidden {
 			t.Errorf("token %q: status = %d, want 403 (body %v)", tok, status, out)
@@ -95,7 +95,7 @@ func registeredAppsVia(t *testing.T, ts *httptest.Server, admin string) []interf
 }
 
 func TestUnregisteredTokenIsAuditedWithAFingerprintNotTheToken(t *testing.T) {
-	s, ts, _ := newTestServer(t)
+	s, ts, _, _ := newTestServer(t)
 
 	if status, _ := call(t, ts, http.MethodGet, "/state", "stranger-token", nil); status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", status)
@@ -117,11 +117,11 @@ func TestUnregisteredTokenIsAuditedWithAFingerprintNotTheToken(t *testing.T) {
 }
 
 func TestBodyLargerThanTheLimitIsRefused(t *testing.T) {
-	s, ts, admin := newTestServer(t)
+	s, _, ops, admin := newTestServer(t)
 	s.cfg.MaxBody = 16
 
 	big := map[string]interface{}{"app": "x", "capability": "ro", "roles": []string{strings.Repeat("a", 512)}}
-	status, _ := call(t, ts, http.MethodPost, "/admin/token/issue", admin, big)
+	status, _ := call(t, ops, http.MethodPost, "/admin/token/issue", admin, big)
 	if status != http.StatusRequestEntityTooLarge {
 		t.Errorf("status = %d, want 413", status)
 	}

@@ -27,50 +27,86 @@ const apiVersion = "2"
 type server struct {
 	cfg       *config
 	reg       *registry
+	hosts     *hosts
 	log       *auditLog
+	guard     *authGuard
 	adminHash string
 }
 
-// routes is a plain switch rather than http.ServeMux: the set of paths is
-// tiny, and an explicit table keeps the "unknown path" answer in one place.
-func (s *server) routes() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// mainRoutes serves the everyday surface. The dangerous endpoints are not
+// here at all: /ops, /admin and /ui live on their own listener (issue #60), so
+// a mistake in one nginx server block cannot expose them.
+func (s *server) mainRoutes() http.Handler {
+	return s.guarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Agent-Proxy-Api", apiVersion)
 		switch r.URL.Path {
 		case "/health":
 			s.handleHealth(w, r)
 		case "/about":
 			s.handleAbout(w, r)
-		case "/admin/token/issue":
-			s.requireCapability(capAdmin, s.handleTokenIssue)(w, r)
-		case "/admin/token/revoke":
-			s.requireCapability(capAdmin, s.handleTokenRevoke)(w, r)
 		default:
-			if r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/") {
-				s.requireIdentity(s.handleUI)(w, r)
-				return
-			}
 			s.handleUnknown(w, r)
 		}
+	}))
+}
+
+// opsRoutes serves the dangerous surface: command execution, token
+// administration and the (not yet built) operator console.
+func (s *server) opsRoutes() http.Handler {
+	return s.guarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Agent-Proxy-Api", apiVersion)
+		switch {
+		case r.URL.Path == "/ops/exec":
+			s.requireCapabilities([]capability{capOPS, capAdmin}, s.handleOpsExec)(w, r)
+		case r.URL.Path == "/admin/token/issue":
+			s.requireCapability(capAdmin, s.handleTokenIssue)(w, r)
+		case r.URL.Path == "/admin/token/revoke":
+			s.requireCapability(capAdmin, s.handleTokenRevoke)(w, r)
+		case r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/"):
+			s.requireIdentity(s.handleUI)(w, r)
+		default:
+			s.handleUnknown(w, r)
+		}
+	}))
+}
+
+// guarded is the front door for both listeners: a source address that has
+// burned its rejected-credential budget is refused before anything else runs
+// (issue #60 §6). /health and /about included — a throttled address gets no
+// information at all.
+func (s *server) guarded(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.guard != nil {
+			if src := clientIP(r, s.cfg.TrustXFF); s.guard.blocked(src) {
+				rid := newRequestID()
+				s.audit(rid, "", r.Method, r.URL.Path, http.StatusTooManyRequests, "rate-limited src="+src)
+				writeJSON(w, http.StatusTooManyRequests, map[string]interface{}{
+					"error":      "too many rejected credentials from this address",
+					"why":        "repeated rejections look like guessing; this address is throttled for a short window",
+					"request_id": rid,
+				})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
-// handleUnknown answers a path this build does not serve. An unregistered
-// token is refused first: it gets nothing, not even a route listing.
+// handleUnknown answers a path this listener does not serve. It still goes
+// through requireIdentity, so an unregistered token — or a registered one
+// calling from outside its allowlist — gets nothing, not even a route listing.
 func (s *server) handleUnknown(w http.ResponseWriter, r *http.Request) {
-	id, _, ok := s.authenticate(r)
-	if !ok {
-		s.requireIdentity(func(http.ResponseWriter, *http.Request) {})(w, r)
-		return
-	}
-	rid := newRequestID()
-	s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusNotFound, "unknown path")
-	writeJSON(w, http.StatusNotFound, map[string]string{
-		"error":      "not implemented in this build",
-		"why":        "this build ships layer 0 (identity) only",
-		"see":        "GET /about lists what exists today",
-		"request_id": rid,
-	})
+	s.requireIdentity(func(w http.ResponseWriter, r *http.Request) {
+		id, _ := identityFrom(r.Context())
+		rid, _ := r.Context().Value(ridKey{}).(string)
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusNotFound, "unknown path")
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error":      "not implemented in this build",
+			"why":        "this build ships layers 0-2; later layers land in later builds",
+			"see":        "GET /about lists what exists today",
+			"request_id": rid,
+		})
+	})(w, r)
 }
 
 func newServer(cfg *config, adminHash string) (*server, error) {
@@ -78,11 +114,22 @@ func newServer(cfg *config, adminHash string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
+	hs, err := loadHosts(cfg.MachinesFile, cfg.MachineRoles)
+	if err != nil {
+		return nil, err
+	}
 	al, err := openAudit(cfg.AuditFile)
 	if err != nil {
 		return nil, err
 	}
-	return &server{cfg: cfg, reg: reg, log: al, adminHash: adminHash}, nil
+	return &server{
+		cfg:       cfg,
+		reg:       reg,
+		hosts:     hs,
+		log:       al,
+		guard:     newAuthGuard(cfg.AuthFailWindow, cfg.AuthFailMax, cfg.AlertURL, cfg.AlertCooldown),
+		adminHash: adminHash,
+	}, nil
 }
 
 func main() {
@@ -108,16 +155,17 @@ func run() error {
 	defer s.log.close()
 
 	log.SetFlags(log.LstdFlags | log.LUTC)
-	log.Printf("agent-proxy %s listening on %s (apps=%d, registry=%s)",
-		version, cfg.ListenAddr, len(s.reg.apps()), cfg.RegistryFile)
+	log.Printf("agent-proxy %s: main %s, ops %s (apps=%d, machines=%d)",
+		version, cfg.ListenAddr, cfg.OpsListenAddr, len(s.reg.apps()), len(s.hosts.list()))
 	if adminPlaintext != "" {
 		// Printed once, to the server's own stderr — never to a client.
 		log.Printf("ADMIN TOKEN (shown once, store it now): %s", adminPlaintext)
 	}
 
-	// SIGHUP re-reads the registry so an operator can hand-edit it without a
-	// restart. A parse error is reported and the running table is kept: a typo
-	// must not lock every agent out.
+	// SIGHUP re-reads the registry and both machine tables, so an operator can
+	// hand-edit them without a restart — narrowing a role is an emergency
+	// brake, so it must not wait for a deploy. A parse error is reported and
+	// the running table is kept: a typo must not lock every agent out.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
@@ -126,24 +174,27 @@ func run() error {
 				log.Printf("SIGHUP: registry NOT reloaded: %v", err)
 				continue
 			}
-			log.Printf("SIGHUP: registry reloaded (apps=%d)", len(s.reg.apps()))
+			if err := s.hosts.reload(); err != nil {
+				log.Printf("SIGHUP: machine tables NOT reloaded: %v", err)
+				continue
+			}
+			log.Printf("SIGHUP: reloaded (apps=%d, machines=%d)", len(s.reg.apps()), len(s.hosts.list()))
 		}
 	}()
 
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           s.routes(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	mainSrv := &http.Server{Addr: cfg.ListenAddr, Handler: s.mainRoutes(), ReadHeaderTimeout: 10 * time.Second}
+	opsSrv := &http.Server{Addr: cfg.OpsListenAddr, Handler: s.opsRoutes(), ReadHeaderTimeout: 10 * time.Second}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	errc := make(chan error, 1)
-	go func() {
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errc <- err
-		}
-	}()
+	errc := make(chan error, 2)
+	for _, srv := range []*http.Server{mainSrv, opsSrv} {
+		go func(srv *http.Server) {
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errc <- fmt.Errorf("%s: %w", srv.Addr, err)
+			}
+		}(srv)
+	}
 
 	select {
 	case err := <-errc:
@@ -152,6 +203,7 @@ func run() error {
 		log.Print("shutting down")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(ctx)
+		_ = opsSrv.Shutdown(ctx)
+		return mainSrv.Shutdown(ctx)
 	}
 }
