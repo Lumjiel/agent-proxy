@@ -26,6 +26,8 @@ Covers the layer-0 acceptance checks that do not need a live broker:
   (n) a second `ap setup` leaves the helper script bytes unchanged
   (o) `--local-only` keeps the helper in the clone's local config
   (p) the helper source lives in the sibling scripts/git-credential file
+  (q) standalone install with an unreachable base exits non-zero with a
+      one-line redacted hint, no traceback, and no token printed
 """
 import hashlib
 import importlib.machinery
@@ -332,6 +334,35 @@ def main():
     check("(o) local helper present", local5 == ["!'%s'" % helper5_script],
           repr(local5))
     check("(o) global left empty", global5 == [], repr(global5))
+
+    # (q) standalone install: base unreachable → clean one-line hint, no
+    # traceback, no token. Copy `ap` into a bin dir with no sibling
+    # scripts/git-credential, so the GET <base>/client/git-credential fallback
+    # is what runs; the origin points at a closed port to force the failure.
+    home6 = os.path.join(root, "home6")
+    repo6 = os.path.join(root, "repo6")
+    bin6 = os.path.join(root, "bin6")
+    os.makedirs(home6)
+    os.makedirs(repo6)
+    os.makedirs(bin6)
+    standalone_ap = os.path.join(bin6, "ap")
+    shutil.copyfile(AP, standalone_ap)
+    os.chmod(standalone_ap, 0o755)
+    env6 = clean_env(home6)
+    env6["AGENT_PROXY_TOKEN"] = FAKE_TOKEN
+    subprocess.run(["git", "init", "-q", repo6], check=True)
+    subprocess.run(["git", "remote", "add", "origin",
+                    "https://127.0.0.1:1/x.git"], cwd=repo6, check=True)
+    r = subprocess.run([standalone_ap, "setup"], cwd=repo6, env=env6,
+                       text=True, capture_output=True)
+    combined = r.stdout + r.stderr
+    check("(q) unreachable-base setup exits non-zero", r.returncode != 0, combined)
+    check("(q) no Python traceback", "Traceback" not in combined, combined)
+    check("(q) hint names the helper fetch",
+          "cannot fetch the helper" in combined, combined)
+    check("(q) hint points at AGENT_PROXY_BASE",
+          "AGENT_PROXY_BASE" in combined, combined)
+    check("(q) no token printed", FAKE_TOKEN not in combined, combined)
 
     real_after = sha256_file(REAL_CRED)
     check("real shared credentials file unchanged", real_before == real_after,

@@ -113,8 +113,14 @@ def load_helper_source(base):
         sys.exit("ap setup: helper source %s is missing and no base to download "
                  "it from" % HELPER_SOURCE_FILE)
     req = urllib.request.Request(base.rstrip("/") + "/client/git-credential")
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return resp.read().decode("utf-8")
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return resp.read().decode("utf-8")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as e:
+        reason = getattr(e, "reason", None) or e
+        sys.exit("ap setup: cannot fetch the helper from %s/client/git-credential "
+                 "(%s) — check AGENT_PROXY_BASE, or copy scripts/git-credential "
+                 "next to ap" % (redact_url(base), reason))
 
 
 def render_helper_script(source, broker_host):
@@ -250,9 +256,10 @@ def send(base, token, method, path, payload, indent):
             raw, status = resp.read().decode(), resp.status
     except urllib.error.HTTPError as e:
         raw, status = e.read().decode(), e.code
-    except urllib.error.URLError as e:
+    except (urllib.error.URLError, OSError) as e:
+        reason = getattr(e, "reason", None) or e
         sys.exit("cannot reach %s: %s — "
-                 "check AGENT_PROXY_BASE, or %s" % (redact_url(base), e.reason, CRED_HINT))
+                 "check AGENT_PROXY_BASE, or %s" % (redact_url(base), reason, CRED_HINT))
     try:
         raw = json.dumps(json.loads(raw), ensure_ascii=False, indent=2 if indent else None)
     except ValueError:
