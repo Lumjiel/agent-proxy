@@ -74,6 +74,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"POST /ops/deploy":           "ops/admin: deploy one project on one machine from that project's recipe on the machine; the machine builds, preflights on a spare port, backs up, swaps atomically, restarts, checks health and version, and rolls back by itself if anything fails",
 			"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
 			"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately",
+			"POST /admin/project/init":   "admin only, ops listener: bring one GitHub repository under the collaboration rules in a single call — the standard label set, the roadmap issue, the shared project file. Create-if-missing everywhere, so calling it again changes nothing",
 			"/ui/*":                      "reserved for the operator console; returns 501 in this build",
 		},
 

@@ -161,3 +161,6 @@ curl -fsS -H "Authorization: Bearer $AGENT_PROXY_TOKEN" \
 1. `GET /about` —— 你是谁（`you.app`）、有哪些端点、开工要先读什么、现在有什么记忆。
 2. `GET /agents.md` —— 就是这份手册（说明你正在读它）。
 3. 读项目自己的 `AGENTS.md` 和路线图 issue —— 项目特有的规矩和"接下来做什么"。
+
+**新仓库接入**：不用手工建标签、开路线图、写项目文件了——操作者调一次
+`POST /admin/project/init {"owner","repo","goal"}` 就全齐（幂等，重复调用不会改任何已存在的东西）。
