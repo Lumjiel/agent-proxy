@@ -37,8 +37,11 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
+import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,6 +49,7 @@ import urllib.request
 TIMEOUT = 700  # seconds; a deploy through /ops/deploy is the slowest call
 CONFIG_DIR = os.path.expanduser("~/.config/agent-proxy")
 CRED_FILE = os.path.join(CONFIG_DIR, "credentials")
+ERASED_FILE = os.path.join(CONFIG_DIR, "erased")
 HELPER_SCRIPT = os.path.join(CONFIG_DIR, "git-credential")
 HELPER_SOURCE_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                   "git-credential")
@@ -164,7 +168,8 @@ def from_remote():
         return None, None, None
     token = p.password or p.username
     app = p.username if p.password else None
-    return "https://" + p.hostname, token, app
+    netloc = p.netloc.split("@")[-1]  # keep host:port, userinfo stripped
+    return "https://" + netloc, token, app
 
 
 def credentials():
@@ -291,7 +296,8 @@ def cmd_setup(local_only=False):
 
     remote_token = (p.password or p.username) if p.username else None
     remote_user = p.username if p.password else None
-    remote_base = "https://" + p.hostname
+    remote_netloc = p.netloc.split("@")[-1]
+    remote_base = "https://" + remote_netloc
 
     f = read_credentials_file()
     env_base = os.environ.get("AGENT_PROXY_BASE") or None
@@ -312,11 +318,16 @@ def cmd_setup(local_only=False):
 
     rewritten = False
     if p.username:
-        clean = "https://%s%s" % (p.hostname, p.path)
+        clean = "https://%s%s" % (remote_netloc, p.path)
         git("remote", "set-url", "origin", clean)
         rewritten = True
 
     write_credentials(base, token, app)
+    # setup rewrites the ticket; tombstones pinned to the old fingerprint are stale.
+    try:
+        os.remove(ERASED_FILE)
+    except OSError:
+        pass
     broker_host = urllib.parse.urlparse(base).hostname or ""
     write_helper_script(load_helper_source(base), broker_host)
 
@@ -358,28 +369,244 @@ def read_git_credential_input():
     return vals
 
 
+def _tombstone_blocked(fp, host_lower):
+    """True if this ticket fingerprint + host is within an active erase tombstone."""
+    if not os.path.isfile(ERASED_FILE):
+        return False
+    now = int(time.time())
+    try:
+        with open(ERASED_FILE, encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split("|")
+                if len(parts) != 3 or parts[0] != fp or parts[1] != host_lower:
+                    continue
+                try:
+                    if int(parts[2]) > now:
+                        return True
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return False
+
+
 def cmd_git_credential(action):
     """Implement the git credential helper: get / store / erase.
 
-    `get` answers username + password; `store` and `erase` accept and forget
-    (the broker hands out one long-lived token per APP, there is nothing to
-    cache server-side here). No token is ever printed on stderr.
+    `get` answers username + password; `store` clears a matching tombstone;
+    `erase` records a short-lived tombstone (fingerprint + host, never the
+    ticket). The shared ticket file is never deleted or rewritten here.
+    No token is ever printed on stderr.
     """
     base, token, app = credentials()
-    if action in ("store", "erase"):
+    inp = read_git_credential_input()
+    host = inp.get("host", "")
+    host_lower = host.lower()
+    fp = fingerprint(token) if token else ""
+
+    if action == "erase":
+        if fp:
+            now = int(time.time())
+            os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+            with open(ERASED_FILE, "a", encoding="utf-8") as f:
+                f.write("%s|%s|%d\n" % (fp, host_lower, now + 600))
+        return 0
+    if action == "store":
+        if os.path.isfile(ERASED_FILE) and fp:
+            try:
+                with open(ERASED_FILE, encoding="utf-8") as f:
+                    kept = [l for l in f
+                            if not l.startswith(fp + "|" + host_lower + "|")]
+                with open(ERASED_FILE, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+            except OSError:
+                pass
         return 0
     if action != "get":
         return 1
-    inp = read_git_credential_input()
-    host = inp.get("host")
+
+    if inp.get("protocol") != "https":
+        print("refusing to serve credentials over non-https protocol (%s); "
+              "the ticket would be sent in plaintext" % (inp.get("protocol") or "none"),
+              file=sys.stderr)
+        return 1
     if base and host:
-        if urllib.parse.urlparse(base).hostname != host:
+        if urllib.parse.urlparse(base).hostname.lower() != host_lower:
             return 1  # another host: this helper has no credential for it
     if not token:
         return 1
+    if _tombstone_blocked(fp, host_lower):
+        return 0
     print("username=%s" % app)
     print("password=%s" % token)
     return 0
+
+
+def _ticket_host(base):
+    """Host bound to the ticket: host part of the base URL, port stripped."""
+    if not base:
+        return ""
+    return urllib.parse.urlparse(base).hostname or ""
+
+
+def _probe_helper(entry, probe_host):
+    """Run one helper entry with a probe; True if it answers a password."""
+    entry = entry.strip()
+    if entry.startswith("!"):
+        cmd = ["sh", "-c", entry[1:]]
+    else:
+        cmd = shlex.split(entry)
+    if not cmd:
+        return False
+    try:
+        p = subprocess.run(cmd, text=True,
+                           input="protocol=https\nhost=%s\n\n" % probe_host,
+                           capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "password=" in p.stdout
+
+
+def _doctor_finish(checks, verdict, code, as_json, verbose):
+    if as_json:
+        print(json.dumps({"checks": checks, "verdict": verdict, "exit": code},
+                         ensure_ascii=False, indent=2))
+        return code
+    for c in checks:
+        print("%s %s: %s" % (c["status"], c["id"], c["summary"]))
+        if verbose and c["detail"]:
+            print("    · " + c["detail"])
+    print(verdict)
+    return code
+
+
+def cmd_doctor(verbose=False, as_json=False):
+    """Diagnose why a push fails: ticket, server, helper, host, rehearsal, protocol."""
+    checks = []
+
+    def add(cid, status, summary, detail=""):
+        checks.append({"id": cid, "status": status, "summary": summary, "detail": detail})
+
+    try:
+        origin = git("remote", "get-url", "origin").stdout.strip()
+    except subprocess.CalledProcessError:
+        add("env", "❌", "当前目录不是带 origin 的 git 仓库")
+        return _doctor_finish(
+            checks, "推不了：不在 git 仓库里；先 clone，或在仓库目录运行 `ap doctor`。",
+            2, as_json, verbose)
+
+    base, token, _app = credentials()
+
+    # 1. ticket file: presence, mode, fingerprint
+    if not os.path.isfile(CRED_FILE):
+        add("ticket", "❌", "凭据文件不存在",
+            "先跑 `ap setup`，或把令牌写进 %s" % CRED_FILE)
+    else:
+        mode = stat.S_IMODE(os.stat(CRED_FILE).st_mode)
+        if mode != 0o600:
+            add("ticket", "⚠️", "凭据文件权限过宽 %s" % oct(mode),
+                "修法：chmod 0600 %s" % CRED_FILE)
+        else:
+            add("ticket", "✅", "凭据文件在位，权限 0600")
+        if not token:
+            add("ticket", "❌", "凭据里没有令牌", CRED_HINT)
+        else:
+            add("ticket", "✅", "令牌指纹 %s" % fingerprint(token))
+
+    # 2. server: which base, reachable, health version vs local HEAD
+    if not base:
+        add("server", "❌", "推不出 base 地址", CRED_HINT)
+    else:
+        add("server", "✅", "使用 base %s" % redact_url(base),
+            "由 origin / 凭据文件 / 环境推导；端口已保留")
+        try:
+            req = urllib.request.Request(base.rstrip("/") + "/health")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                health = json.loads(resp.read().decode())
+            add("server", "✅", "服务器可达，/health version %s" % health.get("version", "?"))
+            try:
+                head = git("rev-parse", "--short", "HEAD").stdout.strip()
+                if health.get("version") and head and health["version"] != head:
+                    add("server", "⚠️",
+                        "线上版本 %s 与本地 HEAD %s 不一致" % (health["version"], head))
+            except subprocess.CalledProcessError:
+                pass
+        except (urllib.error.URLError, OSError) as e:
+            reason = getattr(e, "reason", None) or e
+            add("server", "❌", "连不上 %s" % redact_url(base),
+                "检查 AGENT_PROXY_BASE 与网络；%s" % reason)
+
+    # 3. which helper git actually uses; probe non-our helpers empirically
+    ap_path = os.path.realpath(__file__)
+    ordered = _helper_entries("local") + _helper_entries("global")
+    ours = [e for e in ordered if _is_our_helper(e, ap_path)]
+    probe_host = _ticket_host(base)
+    occupied = None
+    for entry in ordered:
+        if _is_our_helper(entry, ap_path):
+            continue
+        if _probe_helper(entry, probe_host):
+            occupied = entry
+            break
+    if occupied:
+        add("helper", "❌", "被 %s 抢占：它先吐出了密码" % occupied,
+            "把该 helper 移除，或排在我方 helper 之后")
+    elif not ours:
+        add("helper", "❌", "未安装我方 helper",
+            "跑 `ap setup` 把 %s 写进 credential.helper" % HELPER_SCRIPT)
+    else:
+        ours_ok = os.path.isfile(HELPER_SCRIPT)
+        if ours_ok:
+            p = subprocess.run([HELPER_SCRIPT, "get"], text=True,
+                               input="protocol=https\nhost=%s\n\n" % probe_host,
+                               capture_output=True, timeout=15)
+            ours_ok = "password=" in p.stdout
+        if not ours_ok:
+            add("helper", "❌", "我方 helper 取不到票", "检查凭据文件与 host 绑定")
+        else:
+            silent = [e for e in ordered if not _is_our_helper(e, ap_path)]
+            if silent:
+                add("helper", "⚠️", "排在前面的其他 helper 取不到票：%s" % ", ".join(silent))
+            else:
+                add("helper", "✅", "git 将使用我方 helper")
+
+    # 4. host: origin host vs ticket-bound host, case-insensitive
+    origin_host = urllib.parse.urlparse(origin).hostname or ""
+    ticket_host = _ticket_host(base)
+    if origin_host.lower() != ticket_host.lower():
+        add("host", "❌", "host 不匹配：origin %s，票绑 %s" % (origin_host, ticket_host))
+    else:
+        add("host", "✅", "origin 与票绑定的 host 一致")
+
+    # 5. read-only rehearsal: ls-remote must not write to the remote
+    pr = subprocess.run(["git", "ls-remote", "origin"], text=True,
+                        capture_output=True, timeout=30)
+    if pr.returncode == 0:
+        add("rehearsal", "✅", "ls-remote 只读预演成功")
+    else:
+        lines = (pr.stderr or pr.stdout).strip().splitlines()
+        reason = lines[-1].strip()[:160] if lines else ""
+        add("rehearsal", "❌", "ls-remote 失败", reason)
+
+    # 6. remote protocol: http would expose the ticket in plaintext
+    scheme = urllib.parse.urlparse(origin).scheme
+    if scheme != "https":
+        add("protocol", "❌", "origin 是 %s，票会明文发出" % scheme, "改用 https 远端")
+    else:
+        add("protocol", "✅", "origin 走 https")
+
+    bad = [c for c in checks if c["status"] == "❌"]
+    warn = [c for c in checks if c["status"] == "⚠️"]
+    if bad:
+        verdict = "推不了：%s。修法见对应条目。" % "；".join(c["summary"] for c in bad)
+        code = 1
+    elif warn:
+        verdict = "能推，但有警告：%s。" % "；".join(c["summary"] for c in warn)
+        code = 0
+    else:
+        verdict = "能推。"
+        code = 0
+    return _doctor_finish(checks, verdict, code, as_json, verbose)
 
 
 def main(argv=None):
@@ -411,6 +638,9 @@ def main(argv=None):
                          help="keep the helper in this clone's local config instead of the global config")
     gc = sub.add_parser("git-credential", help="git credential helper; not usually run by hand")
     gc.add_argument("action", choices=["get", "store", "erase"])
+    doctor = sub.add_parser("doctor", help="diagnose why a push fails; one line per check, verdict at the end")
+    doctor.add_argument("--verbose", action="store_true", help="print per-check details")
+    doctor.add_argument("--json", action="store_true", help="print a structured JSON result")
 
     args = p.parse_args(argv)
     base, token, app = credentials()
@@ -419,6 +649,8 @@ def main(argv=None):
         return cmd_setup(local_only=args.local_only)
     if args.verb == "git-credential":
         return cmd_git_credential(args.action)
+    if args.verb == "doctor":
+        return cmd_doctor(verbose=args.verbose, as_json=args.json)
     if args.verb == "get":
         return send(base, token, "GET", args.path, None, args.indent)
     if args.verb == "call":
