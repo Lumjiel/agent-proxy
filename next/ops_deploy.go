@@ -137,9 +137,18 @@ func (s *server) handleOpsDeploy(w http.ResponseWriter, r *http.Request) {
 		"request_id":  rid,
 	}
 	if exit != 0 {
-		// The host rolls back on its own; say so, so nobody "fixes" it by
-		// hand on a half-updated service.
-		resp["note"] = "this deploy did not finish; the machine restores the previous file and restarts by itself — read stderr, do not repair the service by hand"
+		// What the caller may conclude depends on how it failed, and saying
+		// the wrong thing here is worse than saying nothing: a deploy that
+		// restarts this very service drops the ssh connection, so exit 255
+		// says nothing at all about the outcome.
+		switch {
+		case strings.Contains(stderr, "rolled back:"):
+			resp["note"] = "the machine rolled this deploy back by itself and restored the previous file; read stderr, do not repair the service by hand"
+		case exit == 255 || timedOut:
+			resp["note"] = "the connection to the machine dropped while the service was restarting, so this answer says nothing about the outcome; the deploy keeps running on the machine and restores the previous file itself if it fails — check GET /health for the version, or the machine's /var/log/agent-ops.log, before doing anything"
+		default:
+			resp["note"] = "the machine refused this deploy before touching the service (see stderr); nothing was changed"
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
