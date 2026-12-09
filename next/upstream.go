@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 func (s *server) endpoint(platform string) (string, string, error) {
@@ -49,6 +50,62 @@ func sanitizeUpstreamErr(err error) string {
 	return "upstream request failed"
 }
 
+// readRateHeaders is the whitelist of upstream headers the read path hands
+// back to the caller (issue #103). A rate-limited agent that only ever sees
+// "403" has to guess when to come back; the platform already told us the number
+// (remaining, reset, retry-after) and the relay was throwing it away. A
+// whitelist rather than "copy everything": upstream headers can carry things an
+// agent has no business reading.
+var readRateHeaders = []string{
+	"X-RateLimit-Limit",
+	"X-RateLimit-Remaining",
+	"X-RateLimit-Reset",
+	"X-RateLimit-Used",
+	"X-RateLimit-Resource",
+	"Retry-After",
+}
+
+// copyRateHeaders copies the whitelisted upstream headers onto a response.
+func copyRateHeaders(dst, src http.Header) {
+	if src == nil {
+		return
+	}
+	for _, h := range readRateHeaders {
+		if v := src.Get(h); v != "" {
+			dst.Set(h, v)
+		}
+	}
+}
+
+// rateFromBody turns "rate limited" into a sentence when the headers say so,
+// because a bare 403 reads like a permissions problem and sends the agent off
+// to ask for a bigger token.
+func rateHint(hdr http.Header) string {
+	if hdr == nil {
+		return ""
+	}
+	rem := hdr.Get("X-RateLimit-Remaining")
+	if rem != "" && rem != "0" {
+		return ""
+	}
+	retry := hdr.Get("Retry-After")
+	reset := hdr.Get("X-RateLimit-Reset")
+	if rem == "" && retry == "" && reset == "" {
+		return ""
+	}
+	if retry != "" {
+		return "platform rate limit reached; retry after " + retry + "s (X-RateLimit headers are on this response)"
+	}
+	if reset != "" {
+		var unix int64
+		if _, e := fmt.Sscan(reset, &unix); e == nil {
+			return "platform rate limit reached; the window resets at " +
+				time.Unix(unix, 0).UTC().Format(time.RFC3339) + " (X-RateLimit headers are on this response)"
+		}
+	}
+	return "platform rate limit reached (X-RateLimit headers are on this response)"
+}
+
 // fetchFile retrieves one file's plain content + metadata from the Contents
 // API of either platform. Shared by /read-style flows and /batch-read.
 // status is the per-item status to report (200/404/502/...); err is nil on
@@ -60,12 +117,19 @@ func sanitizeUpstreamErr(err error) string {
 // byte reduction is the only lever. In raw mode the blob sha is NOT in the
 // response — it is best-effort from the write-path cache ("" when unknown).
 func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath, branch, token string, raw bool) (sha string, size int, plain string, status int, err error) {
+	sha, size, plain, status, _, err = s.fetchFileWithHeaders(ctx, platform, owner, repo, filePath, branch, token, raw)
+	return sha, size, plain, status, err
+}
+
+// fetchFileWithHeaders is fetchFile plus the upstream response headers, so the
+// read path can hand the rate-limit ones back instead of swallowing them.
+func (s *server) fetchFileWithHeaders(ctx context.Context, platform, owner, repo, filePath, branch, token string, raw bool) (sha string, size int, plain string, status int, hdr http.Header, err error) {
 	base, _, _ := s.endpoint(platform)
 	u := fmt.Sprintf("%s/repos/%s/%s/contents/%s",
 		base, url.PathEscape(owner), url.PathEscape(repo), escapeAPIPath(filePath))
 	parsed, perr := url.Parse(u)
 	if perr != nil {
-		return "", 0, "", http.StatusBadRequest, perr
+		return "", 0, "", http.StatusBadRequest, nil, perr
 	}
 	q := parsed.Query()
 	if platform == "gitee" {
@@ -77,7 +141,7 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 	parsed.RawQuery = q.Encode()
 	req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if rerr != nil {
-		return "", 0, "", http.StatusBadRequest, rerr
+		return "", 0, "", http.StatusBadRequest, nil, rerr
 	}
 	req.Header.Set("User-Agent", "agent-proxy/1.0")
 	if platform == "github" {
@@ -90,7 +154,7 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 	}
 	resp, derr := s.cfg.HTTPClient.Do(req)
 	if derr != nil {
-		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(derr))
+		return "", 0, "", http.StatusBadGateway, nil, errors.New(sanitizeUpstreamErr(derr))
 	}
 	defer resp.Body.Close()
 	// In raw mode the body IS the file, so a file that merely starts with '['
@@ -101,19 +165,19 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 	// "truncated": a silently shortened file would be handed on as truth.
 	body, rerr := io.ReadAll(io.LimitReader(resp.Body, s.cfg.MaxBody+1))
 	if rerr != nil {
-		return "", 0, "", http.StatusBadGateway, errors.New(sanitizeUpstreamErr(rerr))
+		return "", 0, "", http.StatusBadGateway, resp.Header, errors.New(sanitizeUpstreamErr(rerr))
 	}
 	if int64(len(body)) > s.cfg.MaxBody {
-		return "", 0, "", http.StatusRequestEntityTooLarge, fmt.Errorf(
+		return "", 0, "", http.StatusRequestEntityTooLarge, resp.Header, fmt.Errorf(
 			"file is larger than the proxy limit of %d MB; fetch it with git instead (git clone through /git)",
 			s.cfg.MaxBody/(1024*1024))
 	}
 	trimmed := bytes.TrimSpace(body)
 	if resp.StatusCode == http.StatusNotFound || (!isRaw && len(trimmed) > 0 && trimmed[0] == '[') {
-		return "", 0, "", http.StatusNotFound, errors.New("file not found")
+		return "", 0, "", http.StatusNotFound, resp.Header, errors.New("file not found")
 	}
 	if resp.StatusCode/100 != 2 {
-		return "", 0, "", resp.StatusCode, fmt.Errorf("read failed (%d): %.200s", resp.StatusCode, string(trimmed))
+		return "", 0, "", resp.StatusCode, resp.Header, fmt.Errorf("read failed (%d): %.200s", resp.StatusCode, string(trimmed))
 	}
 
 	if isRaw {
@@ -121,7 +185,7 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 		// the file. No JSON envelope → no sha; the write-path cache supplies
 		// one when it has seen this file.
 		sha, _ = s.cfg.SHA.get(shaKey(platform, owner, repo, branch, filePath))
-		return sha, len(body), string(body), http.StatusOK, nil
+		return sha, len(body), string(body), http.StatusOK, resp.Header, nil
 	}
 
 	var info struct {
@@ -131,16 +195,16 @@ func (s *server) fetchFile(ctx context.Context, platform, owner, repo, filePath,
 		Encoding string `json:"encoding"`
 	}
 	if json.Unmarshal(trimmed, &info) != nil {
-		return "", 0, "", http.StatusBadGateway, errors.New("bad upstream response")
+		return "", 0, "", http.StatusBadGateway, resp.Header, errors.New("bad upstream response")
 	}
 	plain = info.Content
 	if info.Content != "" && info.Encoding == "base64" {
 		decoded, derr := base64.StdEncoding.DecodeString(
 			strings.NewReplacer("\n", "", "\r", "").Replace(info.Content))
 		if derr != nil {
-			return info.SHA, info.Size, "", http.StatusBadGateway, derr
+			return info.SHA, info.Size, "", http.StatusBadGateway, resp.Header, derr
 		}
 		plain = string(decoded)
 	}
-	return info.SHA, info.Size, plain, http.StatusOK, nil
+	return info.SHA, info.Size, plain, http.StatusOK, resp.Header, nil
 }
