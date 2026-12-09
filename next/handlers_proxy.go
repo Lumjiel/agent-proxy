@@ -79,6 +79,13 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	// Layer 3 objective events (issue #67) are recorded by the server from what
+	// it forwarded. The app comes from the identity the wrapper resolved, never
+	// from the request.
+	obsApp := ""
+	if id, found := identityFrom(r.Context()); found {
+		obsApp = id.App
+	}
 
 	var req proxyRequest
 	if status, err := s.readJSONBody(r, &req); err != nil {
@@ -201,6 +208,12 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	s.auditCompat(rid, fp, req.Platform, method, req.Path, resp.StatusCode, "")
 
+	// What the event observer needs, captured before the body is consumed.
+	obsPath := observePath(req.Platform, req.Path, req.Params)
+	obsState := stateFromBody(req.Body)
+	obsRef := ""
+	needRef := method == http.MethodPost && issueCreateRe.MatchString(obsPath)
+
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
@@ -214,6 +227,7 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		// request_id + sanitized reason, instead of a bare passthrough.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		wrapUpstreamError(w, rid, resp.StatusCode, raw)
+		// A refused call is not an event: observeProxyCall ignores non-2xx.
 		return
 	}
 	if prSrc != nil {
@@ -222,11 +236,72 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(raw)
+		s.observeProxyCall(obsApp, req.Platform, method, obsPath, resp.StatusCode, "", obsState)
 		s.labelCreatedPR(r.Context(), req.Platform, req.Path, token, rid, fp, raw, prSrc)
 		return
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if needRef {
+		// An issue was created: the number lives in the response, so it is
+		// buffered (bodies are small) to record which issue was opened.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		obsRef = issueRefFromResponse(raw)
+	} else {
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}
+	s.observeProxyCall(obsApp, req.Platform, method, obsPath, resp.StatusCode, obsRef, obsState)
+}
+
+// stateFromBody reads the "state" field of a forwarded body, if it has one.
+// A PATCH on an issue closes or reopens it, and only the request body says
+// which.
+func stateFromBody(body interface{}) string {
+	m, ok := body.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	v, _ := m["state"].(string)
+	return v
+}
+
+// issueRefFromResponse returns "#<number>" when a create response carries an
+// issue number. GitHub's numbers are integers and Gitee's are alphanumeric
+// strings, so both shapes are accepted; anything else yields "" rather than a
+// guess.
+func issueRefFromResponse(raw []byte) string {
+	var v struct {
+		Number json.RawMessage `json:"number"`
+	}
+	if json.Unmarshal(raw, &v) != nil {
+		return ""
+	}
+	n := strings.Trim(strings.TrimSpace(string(v.Number)), `"`)
+	if n == "" || n == "null" {
+		return ""
+	}
+	return "#" + n
+}
+
+// giteeOwnerIssueRe matches the owner-level issue paths the proxy rewrites
+// Gitee calls to, where the repository travels in params instead of the path.
+var giteeOwnerIssueRe = regexp.MustCompile(`^/repos/([^/]+)/(issues(?:/[^/]+)?(?:/comments)?)$`)
+
+// observePath is the repository-shaped path the event observer matches on.
+// Gitee issue calls are rewritten to the owner level with the repo in params,
+// so without this the events for them would never be recognised. The rewrite
+// is checked first: an owner-level path also looks like a repository path
+// whose repository is named "issues".
+func observePath(platform, path string, params ParamMap) string {
+	if platform == "gitee" && params != nil {
+		if repo := strings.TrimSpace(params["repo"]); repo != "" {
+			if m := giteeOwnerIssueRe.FindStringSubmatch(path); m != nil {
+				return "/repos/" + m[1] + "/" + repo + "/" + m[2]
+			}
+		}
+	}
+	return path
 }
 
 // labelCreatedPR adds "source:<app>" to a PR the caller just created. The

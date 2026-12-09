@@ -21,7 +21,7 @@ Agent（手机 App / 沙箱）          你的服务器                GitHub / 
 | **0 身份与信任** | 我是谁 | ✅ **已上线**（2026-12-08 切换）：一 APP 一 Token（`apps.registry`：capability + roles）、无会话、盖章行 `> source: <app>`、`/admin/token/*` 签发吊销 | 本文「身份与 APP 状态」「多 Agent 协作协议」 |
 | **1 代码空间** | 我怎么写代码 | ✅ 完成可用，冻结 | 本文「它怎么解决」「端点全景」 |
 | **2 服务器空间** | 我怎么操作机器 | ✅ **已上线**：`POST /ops/exec`（一次一条命令，无白名单，边界在目标机角色用户+sudo）、APP→roles→机器三段绑定、5 台机已按 proxy/deploy/sandbox 分权 | [`docs/layer2-ops.md`](docs/layer2-ops.md) |
-| **3 协作体验** | 我怎么和别人协作 | ✅ **已上线**：`/state`（shared / `app:<你>` 作用域、`expected_rev`、归档不删除）、`POST /claim` 原子认领、服务端自动追加客观事件（`state_written` 已端到端生效；`pr_merged` 等仓库事件的接缝已就绪，随事件接入端点启用） | [`docs/layer3-collab.md`](docs/layer3-collab.md) |
+| **3 协作体验** | 我怎么和别人协作 | ✅ **已上线**：`/state`（shared / `app:<你>` 作用域、`expected_rev`、归档不删除）、`POST /claim` 原子认领、服务端自动追加客观事件（五类全部端到端生效：`/proxy` 与 git 通道已接线，issue #67） | [`docs/layer3-collab.md`](docs/layer3-collab.md) |
 | **4 记忆与知识** | 我怎么记住并传承 | ✅ **已上线**：`GET /recall` 字面检索（只返 snippet）、`shared/knowledge/` 与项目 notes 只能追加、读时 `stale`、`/about` 的 `memory` 块 | [`docs/layer4-memory.md`](docs/layer4-memory.md) |
 | **5 任务编排** | 我怎么干完活 | ⬜ 未来 | — |
 | **6 观测与自愈** | 我怎么知道自己干对了 | 🟡 种子：`status.py`、认证限速+告警、审计日志；旧版 deploy 自回滚随四动作下线，待新编排层重建 | 本文「告警」 |
@@ -445,7 +445,7 @@ go test ./...
 - [x] 第 2 层收口：`/ops/exec` 无白名单执行，边界在目标机角色用户 + sudo
 - [x] 第 3 层：`/state` `/claim` 跨 APP 协作与客观事件流上线
 - [x] 第 4 层：`/recall` 记忆检索上线
-- [ ] 客观事件接入仓库调用（`observeProxyCall` 接缝已就绪，`pr_merged` 等待启用）
+- [x] 客观事件接入仓库调用（`/proxy` 与 git 通道已接线，五类事件全部生效）
 - [ ] 第 4 层网页端：记忆浏览器（`/ui` 已占位 501）
 - [ ] 第 5 / 6 层：任务编排、观测自愈——部署自回滚需在新系统重建
 - [ ] MCP 层（官方 go-sdk，给支持 MCP 的桌面端 Agent 用）

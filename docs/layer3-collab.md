@@ -95,7 +95,7 @@ shared/project/<owner>/<repo>/log-<YYYYMM>
 | `pr_merged` | `PUT /repos/o/r/pulls/{n}/merge` 成功 |
 | `issue_opened` | `POST /repos/o/r/issues` 成功；或 `PATCH .../issues/{n}` 且 body 的 `state` 是 `open`（reopen） |
 | `issue_closed` | `PATCH /repos/o/r/issues/{n}`（`state` 为 `closed` 或未知） |
-| `branch_pushed` | git 通道收到一次 push（`observePush`） |
+| `branch_pushed` | git 通道的 push 里，平台报告为 `ok` 的每个 ref（记完整 ref 名） |
 | `state_written` | 有人写了 `shared/project/<owner>/<repo>` 下的键——**只记 scope 和 key，永不记值** |
 
 约束：
@@ -109,7 +109,14 @@ shared/project/<owner>/<repo>/log-<YYYYMM>
 
 ### 现状（必须说清）
 
-第 1 层（git 通道与 `/proxy`）**还不在新二进制里**，所以今天没有任何调用会触发 `pr_merged` / `issue_opened` / `issue_closed` / `branch_pushed`。`observeProxyCall` / `observePush` 是第 1 层转发代码要接的**接缝**，在本层直接测试（`next/events_test.go`）。`state_written` 已经端到端生效：走 `/state` 写项目文件就会产生事件。
+第 1 层（git 通道与 `/proxy`）已经在新二进制里，事件也已接线（issue #67）：`/proxy` 每次转发成功后调 `observeProxyCall`，git 通道每次 push 收到平台报告后按每个 ref 调 `observePush`。所以五类事件现在**全部端到端生效**。
+
+接线细节：
+
+- 只记平台**真的接受**的东西：push 的 ref 必须是报告里的 `ok`；HTTP 非 2xx、被拒绝的 ref、读不出来的报告一律不记。
+- push 事件在回复已经流回客户端**之后**才写（审计日志是同步记录，事件紧随其后）。
+- Gitee 的 issue 调用在代理内部被改写成 owner 级路径，仓库名在 `params.repo` 里，事件按改写前的仓库归属记录。
+- 事件写不进去（磁盘满、日志键上是非数组）时，转发照常成功——事件是尽力而为。
 
 ## 四、明确不做
 
