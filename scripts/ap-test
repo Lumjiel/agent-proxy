@@ -49,10 +49,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 AP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ap")
 FAKE_TOKEN = "fake-token-abc"
 FAKE_FP = hashlib.sha256(FAKE_TOKEN.encode()).hexdigest()[:8]
+FAKE_SESSION = "fake-session-xyz"
+FAKE_SESSION_FP = hashlib.sha256(FAKE_SESSION.encode()).hexdigest()[:8]
 FAKE_URL = "https://%s@example.invalid/x.git" % FAKE_TOKEN
 REAL_CRED = os.path.expanduser("~/.config/agent-proxy/credentials")
 
@@ -558,6 +561,51 @@ def main():
               r.stdout == "" and r.stderr == "", repr((r.stdout, r.stderr)))
     finally:
         srv2.shutdown()
+
+    # (w) session ticket: passive reuse, expiry fallback, helper serves the
+    # session, doctor reports the ticket kind. None of these contacts a broker.
+    home_cache = os.path.join(home, ".cache", "agent-proxy")
+    os.makedirs(home_cache, exist_ok=True)
+    home_cache_sess = os.path.join(home_cache, "session-doubao")
+
+    # A valid cached session wins over the root ticket.
+    with open(home_cache_sess, "w", encoding="utf-8") as f:
+        json.dump({"token": FAKE_SESSION, "expires_at": time.time() + 600}, f)
+    _b, t10, _a, k10, rem10 = mod.resolve_token()
+    check("(w) resolve prefers valid session",
+          k10 == "session" and t10 == FAKE_SESSION, repr((k10, t10)))
+    check("(w) session remaining > 0",
+          isinstance(rem10, int) and rem10 > 0, repr(rem10))
+
+    # Expired session falls back to the root ticket, never an error on the cache.
+    with open(home_cache_sess, "w", encoding="utf-8") as f:
+        json.dump({"token": FAKE_SESSION, "expires_at": time.time() - 10}, f)
+    _b, t10, _a, k10, _ = mod.resolve_token()
+    check("(w) expired session falls back to root",
+          k10 == "root" and t10 != FAKE_SESSION, repr((k10, t10)))
+
+    # The standalone helper serves the session password when a valid cache exists.
+    home8_cache = os.path.join(home8, ".cache", "agent-proxy")
+    os.makedirs(home8_cache, exist_ok=True)
+    with open(os.path.join(home8_cache, "session-doubao"), "w", encoding="utf-8") as f:
+        json.dump({"token": FAKE_SESSION, "expires_at": time.time() + 600}, f)
+    r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
+                       input="protocol=https\nhost=example.invalid\n\n",
+                       capture_output=True)
+    check("(w) helper serves session password",
+          ("password=" + FAKE_SESSION) in r.stdout, r.stdout)
+    check("(w) helper does not serve root", FAKE_TOKEN not in r.stdout, r.stdout)
+
+    # doctor --json ticket check reports the resolved ticket kind.
+    rj = run(["doctor", "--json"], repo8, env8)
+    try:
+        doc = json.loads(rj.stdout)
+        ticket_summ = " ".join(
+            c["summary"] for c in doc.get("checks", []) if c["id"] == "ticket")
+        check("(w) doctor ticket names a kind",
+              ("根票" in ticket_summ or "会话票" in ticket_summ), ticket_summ)
+    except ValueError:
+        check("(w) doctor --json parses", False, rj.stdout)
 
     real_after = sha256_file(REAL_CRED)
     check("real shared credentials file unchanged", real_before == real_after,

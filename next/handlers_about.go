@@ -67,11 +67,13 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"real GitHub/Gitee credentials and injects them. The APP never sees them.",
 		"you": you,
 
+		"rotate_risk": "POST /auth/token/rotate lets whoever holds a valid root ticket replace it; for a legitimate holder this is a forced sign-out, and it grants no new capability.",
+
 		"identity_model": map[string]interface{}{
-			"app":        "permanent identity; one token per APP, never expires, revocable",
+			"app":        "permanent identity; one root token per APP, never expires, revocable",
 			"capability": []string{"ro", "rw", "ops", "admin"},
 			"roles":      "which classes of server this APP may touch; the vocabulary is defined by layer 2",
-			"no_session": "there is no session token: an APP's identity is the same in every conversation",
+			"session":    "a root ticket can mint a 10-minute session ticket; sessions are in-memory, die on restart, and cannot mint more sessions or rotate the root",
 			"no_device":  "there is no device field: the APP is the identity",
 		},
 
@@ -79,7 +81,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"header":  "Authorization: Bearer <token>",
 			"basic":   "git sends the token as the HTTP password",
 			"query":   "a token in the query string is never accepted — it would leak into logs",
-			"unknown": "an unregistered token gets 403 on everything except /health and /about",
+			"unknown": "an unregistered, revoked or expired ticket gets 401 on everything except /health and /about",
 		},
 
 		"endpoints": map[string]string{
@@ -94,6 +96,9 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"GET /events":                "what the server itself recorded for one project: GET /events?owner=Lumjiel&repo=agent-proxy[&month=YYYYMM][&limit=N] — the last N objective events (merged PRs, issues opened and closed, pushed branches, project writes), oldest first. Best effort, not a ledger",
 			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
 			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
+			"POST /auth/token":           "root ticket mints a 10-minute session ticket; the session cannot mint more sessions",
+			"POST /auth/token/rotate":    "rotate this APP's root ticket; the old root stops working immediately and the new plaintext is returned once",
+			"POST /admin/session/revoke": "admin only: invalidate every session ticket minted for one APP",
 			"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
 			"POST /ops/deploy":           "ops/admin: deploy one project on one machine from that project's recipe on the machine; the machine builds, preflights on a spare port, backs up, swaps atomically, restarts, checks health and version, and rolls back by itself if anything fails",
 			"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",

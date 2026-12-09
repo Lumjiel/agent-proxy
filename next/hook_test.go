@@ -70,11 +70,11 @@ func TestPrePushHookNeedsATokenAndIsReadOnly(t *testing.T) {
 	_, ts, ops, admin := newTestServer(t)
 	tok := issueApp(t, ops, admin, "wire-app", "rw")
 
-	if status, _, _ := rawGet(t, ts, http.MethodGet, "/hooks/pre-push", ""); status != http.StatusForbidden {
-		t.Errorf("anonymous: status = %d, want 403", status)
+	if status, _, _ := rawGet(t, ts, http.MethodGet, "/hooks/pre-push", ""); status != http.StatusUnauthorized {
+		t.Errorf("anonymous: status = %d, want 401", status)
 	}
-	if status, _, _ := rawGet(t, ts, http.MethodGet, "/hooks/pre-push", "stranger"); status != http.StatusForbidden {
-		t.Errorf("unregistered token: status = %d, want 403", status)
+	if status, _, _ := rawGet(t, ts, http.MethodGet, "/hooks/pre-push", "stranger"); status != http.StatusUnauthorized {
+		t.Errorf("unregistered token: status = %d, want 401", status)
 	}
 	if status, _, _ := rawGet(t, ts, http.MethodPost, "/hooks/pre-push", tok); status != http.StatusMethodNotAllowed {
 		t.Errorf("POST: status = %d, want 405", status)

@@ -78,6 +78,25 @@ func (s *server) audit(rid, app, method, path string, status int, note string) {
 	s.log.write(rec)
 }
 
+// auditAuth is audit plus the ticket kind ("root" | "session") and the ticket
+// fingerprint (fp8). The plaintext never appears; these two fields are the
+// only proof an audit line carries about which credential was used.
+func (s *server) auditAuth(rid, app, method, path string, status int, note, ticket, fp string) {
+	rec := map[string]interface{}{
+		"rid":    rid,
+		"app":    app,
+		"method": method,
+		"path":   path,
+		"status": status,
+		"ticket": ticket,
+		"fp":     fp,
+	}
+	if note != "" {
+		rec["note"] = note
+	}
+	s.log.write(rec)
+}
+
 // readAllLimited reads a body, refusing anything above limit with 413 rather
 // than silently truncating it.
 func readAllLimited(r *http.Request, limit int64) ([]byte, error) {

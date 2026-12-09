@@ -18,10 +18,13 @@ import (
 func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
 	w.Header().Set("X-Request-Id", rid)
-	fp, _, _, ok := s.authenticateHash(r)
+	id, fp, _, _, kind, ok := s.authenticateDetailed(r)
 	if !ok {
 		s.auditCompat(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.gateSelfAuth(w, r, id, kind) {
 		return
 	}
 	var req struct {

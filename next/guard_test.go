@@ -84,8 +84,8 @@ func TestRepeatedRejectionsAreThrottled(t *testing.T) {
 	s.guard = newAuthGuard(time.Minute, 2, "", 0)
 
 	for i := 0; i < 2; i++ {
-		if status, _ := call(t, ts, http.MethodGet, "/nope", "bad-token", nil); status != http.StatusForbidden {
-			t.Fatalf("attempt %d: status = %d, want 403", i+1, status)
+		if status, _ := call(t, ts, http.MethodGet, "/nope", "bad-token", nil); status != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status = %d, want 401", i+1, status)
 		}
 	}
 	status, out := call(t, ts, http.MethodGet, "/nope", "bad-token", nil)

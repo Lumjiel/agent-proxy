@@ -48,12 +48,17 @@ import urllib.request
 
 TIMEOUT = 700  # seconds; a deploy through /ops/deploy is the slowest call
 CONFIG_DIR = os.path.expanduser("~/.config/agent-proxy")
+CACHE_DIR = os.path.expanduser("~/.cache/agent-proxy")
 CRED_FILE = os.path.join(CONFIG_DIR, "credentials")
 ERASED_FILE = os.path.join(CONFIG_DIR, "erased")
 HELPER_SCRIPT = os.path.join(CONFIG_DIR, "git-credential")
 HELPER_SOURCE_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                   "git-credential")
 DEFAULT_APP = "doubao"
+# Refresh a session once it is this close to expiry.
+SESSION_REFRESH_WINDOW = 90
+# Hard ceiling for a reachability check: never hang on a dead broker.
+REACH_TIMEOUT = 10
 
 CRED_HINT = ("run `ap setup` in this clone, or put the token in %s "
              "(TOKEN=..., BASE=...)" % CRED_FILE)
@@ -77,6 +82,83 @@ def read_credentials_file():
     except OSError:
         return {}
     return vals
+
+
+def _session_path(app):
+    return os.path.join(CACHE_DIR, "session-" + app)
+
+
+def load_session(app):
+    """Return (token, expires_at_unix) for a cached session, else None.
+
+    A session is only ever reused here; this never fetches one. A missing,
+    unreadable, malformed, or already-expired cache returns None and leaves
+    the caller on the root ticket with byte-identical behavior.
+    """
+    if not app:
+        return None
+    try:
+        with open(_session_path(app), encoding="utf-8") as f:
+            data = json.load(f)
+        token = data.get("token")
+        exp = data.get("expires_at")
+        if not token or not isinstance(exp, (int, float)):
+            return None
+        return token, float(exp)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def save_session(app, token, expires_at):
+    try:
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+        payload = json.dumps({"token": token, "expires_at": expires_at})
+        fd = os.open(_session_path(app), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.chmod(_session_path(app), 0o600)
+    except OSError:
+        pass
+
+
+def _valid_session_token(app):
+    """Return a still-valid cached session ticket, else None. Pure local read."""
+    sess = load_session(app)
+    if not sess:
+        return None
+    tok, exp = sess
+    if time.time() < exp:
+        return tok
+    return None
+
+
+def maybe_refresh(base, app, root):
+    """Refresh a near-expiry cached session once; fall back to root on failure.
+
+    This never runs when there is no cached session, and it never probes the
+    broker for a healthy session. It only mints when the cached session is
+    inside the refresh window; on any failure it drops to the root ticket
+    with an explicit stderr note — never silent, never echoing the ticket.
+    """
+    sess = load_session(app)
+    if not sess:
+        return
+    _, exp = sess
+    if time.time() >= exp:
+        sys.stderr.write("会话票过期且无法续期：回落根票\n")
+        return
+    if exp - time.time() >= SESSION_REFRESH_WINDOW:
+        return
+    if not root:
+        return
+    try:
+        req = urllib.request.Request(base.rstrip("/") + "/auth/token", method="POST")
+        req.add_header("Authorization", "Bearer " + root)
+        with urllib.request.urlopen(req, timeout=REACH_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode())
+        save_session(app, data["token"], time.time() + data["expires_in"])
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
+        sys.stderr.write("会话票过期且无法续期：回落根票\n")
 
 
 def write_credentials(base, token, app):
@@ -186,6 +268,29 @@ def credentials():
     token = os.environ.get("AGENT_PROXY_TOKEN") or f.get("TOKEN") or remote_token
     app = os.environ.get("AGENT_PROXY_APP") or f.get("APP") or remote_app or DEFAULT_APP
     return base, token, app
+
+
+def resolve_token():
+    """Pick the ticket to send, without ever making a network call here.
+
+    Precedence: $AGENT_PROXY_TOKEN -> a cached session that still has time
+    left -> the root ticket. A session is reused only when its cache file
+    already exists and is unexpired; minting and refresh stay on explicit
+    paths (`ap setup`, doctor guidance), so a clone with no cache file keeps
+    the old root-ticket behavior byte-for-byte and never probes the broker.
+
+    Returns (base, token, app, kind, remaining_seconds_or_None).
+    """
+    base, root, app = credentials()
+    env = os.environ.get("AGENT_PROXY_TOKEN")
+    if env:
+        return base, env, app, "env", None
+    sess = load_session(app)
+    if sess:
+        token, exp = sess
+        if time.time() < exp:
+            return base, token, app, "session", int(exp - time.time())
+    return base, root, app, "root", None
 
 
 def fingerprint(token):
@@ -459,8 +564,9 @@ def cmd_git_credential(action):
         return 1
     if _tombstone_blocked(fp, host_lower):
         return 0
+    serve_token = _valid_session_token(app) or token
     print("username=%s" % app)
-    print("password=%s" % token)
+    print("password=%s" % serve_token)
     return 0
 
 
@@ -561,7 +667,7 @@ def cmd_doctor(verbose=False, as_json=False):
             checks, "推不了：不在 git 仓库里；先 clone，或在仓库目录运行 `ap doctor`。",
             2, as_json, verbose)
 
-    base, token, _app = credentials()
+    base, token, _app, kind, remaining = resolve_token()
 
     # 1. ticket file: presence, mode, fingerprint
     if not os.path.isfile(CRED_FILE):
@@ -577,7 +683,11 @@ def cmd_doctor(verbose=False, as_json=False):
         if not token:
             add("ticket", "❌", "凭据里没有令牌", CRED_HINT)
         else:
-            add("ticket", "✅", "令牌指纹 %s" % fingerprint(token))
+            kind_label = {"root": "根票", "session": "会话票",
+                          "env": "环境变量票"}.get(kind, kind)
+            expiry = "" if remaining is None else "，剩余 %d 秒" % remaining
+            add("ticket", "✅", "令牌指纹 %s（%s%s）"
+                % (fingerprint(token), kind_label, expiry))
 
     # 2. server: which base, reachable, health version vs local HEAD
     if not base:
@@ -717,7 +827,11 @@ def main(argv=None):
     rh.add_argument("source", nargs="?")
 
     args = p.parse_args(argv)
-    base, token, app = credentials()
+    _, root_token, _ = credentials()
+    base, token, app, kind, _remaining = resolve_token()
+    if kind == "session":
+        maybe_refresh(base, app, root_token)
+        base, token, app, kind, _remaining = resolve_token()
 
     if args.verb == "setup":
         return cmd_setup(local_only=args.local_only)

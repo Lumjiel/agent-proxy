@@ -36,10 +36,13 @@ func otherPlatform(platform string) string {
 //	GET /read?token=..&platform=gitee&owner=o&repo=r&path=p&branch=main
 func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
-	fp, _, _, ok := s.authenticateHash(r)
+	id, fp, _, _, kind, ok := s.authenticateDetailed(r)
 	if !ok {
 		s.auditCompat(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.gateSelfAuth(w, r, id, kind) {
 		return
 	}
 	q := r.URL.Query()
@@ -116,10 +119,13 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
-	fp, _, scope, ok := s.authenticateHash(r)
+	id, fp, _, scope, kind, ok := s.authenticateDetailed(r)
 	if !ok {
 		s.auditCompat(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.gateSelfAuth(w, r, id, kind) {
 		return
 	}
 
@@ -182,10 +188,13 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
-	fp, _, scope, ok := s.authenticateHash(r)
+	id, fp, _, scope, kind, ok := s.authenticateDetailed(r)
 	if !ok {
 		s.auditCompat(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.gateSelfAuth(w, r, id, kind) {
 		return
 	}
 	if scope != scopeRW {

@@ -73,10 +73,13 @@ func rewriteGiteeIssuePath(p string, params ParamMap) (string, ParamMap) {
 func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
 	w.Header().Set("X-Request-Id", rid)
-	fp, hash, scope, ok := s.authenticateHash(r)
+	id, fp, hash, scope, kind, ok := s.authenticateDetailed(r)
 	if !ok {
 		s.auditCompat(rid, fp, "-", r.Method, r.URL.Path, 401, "auth-denied")
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.gateSelfAuth(w, r, id, kind) {
 		return
 	}
 	// Layer 3 objective events (issue #67) are recorded by the server from what

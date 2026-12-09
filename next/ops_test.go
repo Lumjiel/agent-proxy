@@ -161,8 +161,8 @@ func TestExecNeedsTheOpsCapability(t *testing.T) {
 	} else if s, _ := body["error"].(string); s == "" {
 		t.Errorf("role refusal carries no reason: %v", body)
 	}
-	if status, _ := execCall(t, ops, "stranger", map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusForbidden {
-		t.Errorf("unregistered token: status = %d, want 403", status)
+	if status, _ := execCall(t, ops, "stranger", map[string]interface{}{"host": "nj-1", "cmd": "id"}); status != http.StatusUnauthorized {
+		t.Errorf("unregistered token: status = %d, want 401", status)
 	}
 }
 

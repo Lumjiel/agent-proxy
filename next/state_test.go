@@ -184,11 +184,11 @@ func TestReadOnlyAppCannotWrite(t *testing.T) {
 
 func TestUnregisteredTokenGetsNothing(t *testing.T) {
 	_, ts, _, _ := newTestServer(t)
-	if status, _ := getState(t, ts, "stranger", stateSharedScope, "project/o/r"); status != http.StatusForbidden {
-		t.Errorf("/state: status = %d, want 403", status)
+	if status, _ := getState(t, ts, "stranger", stateSharedScope, "project/o/r"); status != http.StatusUnauthorized {
+		t.Errorf("/state: status = %d, want 401", status)
 	}
-	if status, _ := call(t, ts, http.MethodPost, "/claim", "stranger", map[string]interface{}{"issue": 1}); status != http.StatusForbidden {
-		t.Errorf("/claim: status = %d, want 403", status)
+	if status, _ := call(t, ts, http.MethodPost, "/claim", "stranger", map[string]interface{}{"issue": 1}); status != http.StatusUnauthorized {
+		t.Errorf("/claim: status = %d, want 401", status)
 	}
 }
 

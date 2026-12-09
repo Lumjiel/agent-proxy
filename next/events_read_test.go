@@ -165,8 +165,8 @@ func TestEventsValidatesItsInput(t *testing.T) {
 		})
 	}
 
-	if status, _ := eventsGet(t, ts, "", "?owner=o&repo=r"); status != http.StatusForbidden {
-		t.Errorf("anonymous: status = %d, want 403", status)
+	if status, _ := eventsGet(t, ts, "", "?owner=o&repo=r"); status != http.StatusUnauthorized {
+		t.Errorf("anonymous: status = %d, want 401", status)
 	}
 	if status, _ := call(t, ts, http.MethodPost, "/events?owner=o&repo=r", tok, nil); status != http.StatusMethodNotAllowed {
 		t.Errorf("POST: status = %d, want 405", status)

@@ -115,11 +115,11 @@ func TestUnknownPathIs404ForRegisteredAnd403ForStranger(t *testing.T) {
 		t.Errorf("registered app on /state: status = %d, want 404", status)
 	}
 	status, out := call(t, ts, http.MethodGet, "/nope", "not-a-real-token", nil)
-	if status != http.StatusForbidden {
-		t.Fatalf("stranger on /state: status = %d, want 403", status)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("stranger on /state: status = %d, want 401", status)
 	}
 	if out["token_fp"] == nil || out["request_id"] == nil {
-		t.Errorf("403 body lacks token_fp/request_id: %v", out)
+		t.Errorf("401 body lacks token_fp/request_id: %v", out)
 	}
 }
 
@@ -130,8 +130,8 @@ func TestUIAnswers501ForRegisteredApp(t *testing.T) {
 	if status, _ := call(t, ops, http.MethodGet, "/ui/anything", tok, nil); status != http.StatusNotImplemented {
 		t.Errorf("/ui/* status = %d, want 501", status)
 	}
-	if status, _ := call(t, ops, http.MethodGet, "/ui/", "stranger", nil); status != http.StatusForbidden {
-		t.Errorf("stranger on /ui/: status = %d, want 403", status)
+	if status, _ := call(t, ops, http.MethodGet, "/ui/", "stranger", nil); status != http.StatusUnauthorized {
+		t.Errorf("stranger on /ui/: status = %d, want 401", status)
 	}
 	// The console is not on the main listener at all.
 	if status, _ := call(t, ts, http.MethodGet, "/ui/anything", tok, nil); status != http.StatusNotFound {

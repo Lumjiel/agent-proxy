@@ -84,6 +84,13 @@ type config struct {
 	AuthFailWindow time.Duration
 	AlertURL       string
 	AlertCooldown  time.Duration
+
+	// AUTH_ROOT_MINT_ONLY: when set, a root ticket may only mint sessions,
+	// rotate its own root, and call /admin/*. Empty = off (current behavior).
+	// "1"/"true"/"yes" applies globally; otherwise a comma list of APP names
+	// is a per-APP canary. Default off; production leaves it unset.
+	RootMintOnlyGlobal bool
+	RootMintOnlyApps   map[string]bool
 }
 
 func envOr(key, fallback string) string {
@@ -157,15 +164,36 @@ func loadConfig() (*config, error) {
 		SSHPath:        os.Getenv("OPS_SSH_PATH"),
 		MaxBody:        int64(maxMB) * 1024 * 1024,
 
-		AuthFailMax:    authMax,
-		AuthFailWindow: time.Duration(authWindow) * time.Second,
-		AlertURL:       strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL")),
-		AlertCooldown:  time.Duration(alertCooldown) * time.Second,
+		AuthFailMax:      authMax,
+		AuthFailWindow:   time.Duration(authWindow) * time.Second,
+		AlertURL:         strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL")),
+		AlertCooldown:    time.Duration(alertCooldown) * time.Second,
+		RootMintOnlyApps: map[string]bool{},
 	}
+	c.parseRootMintOnly()
 	if err := c.layer1Init(); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// parseRootMintOnly reads AUTH_ROOT_MINT_ONLY: "" off; "1"/"true"/"yes" global;
+// otherwise a comma-separated list of APP names treated as a canary list.
+func (c *config) parseRootMintOnly() {
+	v := strings.TrimSpace(os.Getenv("AUTH_ROOT_MINT_ONLY"))
+	if v == "" {
+		return
+	}
+	switch strings.ToLower(v) {
+	case "1", "true", "yes":
+		c.RootMintOnlyGlobal = true
+		return
+	}
+	for _, app := range strings.Split(v, ",") {
+		if app = strings.TrimSpace(app); app != "" {
+			c.RootMintOnlyApps[app] = true
+		}
+	}
 }
 
 // bootstrapAdmin returns the admin token's hash, and — only when it had to
