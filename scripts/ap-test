@@ -18,6 +18,12 @@ Covers the layer-0 acceptance checks that do not need a live broker:
       `ap setup` and never prints the token
   (h) a non-https origin carrying userinfo is refused without echoing the
       token; the real shared credentials file is byte-identical before/after
+  (i) the standalone helper runs outside any clone and answers on match
+  (j) a mismatched host gets no output and exit 0
+  (k) with the credentials file gone, a matching host exits 1 with a hint
+  (l) the helper config points at the config-dir script, never the repo path
+  (m) pre-existing other helper entries are kept, order unchanged
+  (n) a second `ap setup` leaves the helper script bytes unchanged
 """
 import hashlib
 import importlib.machinery
@@ -108,6 +114,8 @@ def main():
 
     cred_dir = os.path.join(home, ".config", "agent-proxy")
     cred_file = os.path.join(cred_dir, "credentials")
+    helper_script = os.path.join(cred_dir, "git-credential")
+    repo_ap_dir = os.path.dirname(AP)
 
     # (a) file exists, 0600, BASE/TOKEN present
     check("(a) credentials file exists", os.path.isfile(cred_file))
@@ -140,12 +148,28 @@ def main():
     check("(c) credential.helper is set", len(helpers) == 1 and helpers[0],
           repr(helpers))
 
-    # (d) second setup: file and helper list unchanged, no duplicate
+    # (l) standalone helper in the config dir, 0700; config never points back
+    # into the source checkout (decoupling).
+    check("(l) helper script exists", os.path.isfile(helper_script))
+    if os.path.isfile(helper_script):
+        hmode = stat.S_IMODE(os.stat(helper_script).st_mode)
+        check("(l) helper script mode 0700", hmode == 0o700, oct(hmode))
+    expected_helper = "!'%s'" % helper_script
+    check("(l) helper points at config-dir script", helpers == [expected_helper],
+          repr(helpers))
+    check("(l) helper config has no repo path",
+          all(repo_ap_dir not in h and AP not in h for h in helpers),
+          repr(helpers))
+
+    # (d) second setup: file, helper script and helper list unchanged, no dup
     before = open(cred_file, encoding="utf-8").read()
+    script_before = open(helper_script, encoding="utf-8").read()
     r2 = run(["setup"], repo, env)
     check("(d) second setup exits 0", r2.returncode == 0, r2.stderr + r2.stdout)
     after = open(cred_file, encoding="utf-8").read()
     check("(d) credentials file unchanged", before == after)
+    script_after = open(helper_script, encoding="utf-8").read()
+    check("(n) helper script bytes unchanged", script_before == script_after)
     helpers2 = helper_list(repo)
     check("(d) helper still one entry", helpers2 == helpers, repr(helpers2))
 
@@ -180,6 +204,34 @@ def main():
         check("helper %s prints no token" % action,
               FAKE_TOKEN not in r.stdout + r.stderr)
 
+    # (i) standalone helper works outside any clone (the decoupling proof)
+    r = subprocess.run([helper_script, "get"], cwd="/tmp", env=env, text=True,
+                       input="protocol=https\nhost=example.invalid\n\n",
+                       capture_output=True)
+    check("(i) standalone helper exits 0", r.returncode == 0, r.stderr)
+    check("(i) standalone username=doubao", "username=doubao" in r.stdout, r.stdout)
+    check("(i) standalone password=<token>", "password=" + FAKE_TOKEN in r.stdout,
+          r.stdout)
+
+    # (j) mismatched host: no ticket, silent exit 0
+    r = subprocess.run([helper_script, "get"], cwd="/tmp", env=env, text=True,
+                       input="protocol=https\nhost=example.org\n\n",
+                       capture_output=True)
+    check("(j) mismatched host exits 0", r.returncode == 0, r.stderr)
+    check("(j) mismatched host prints nothing", r.stdout == "" and r.stderr == "",
+          repr((r.stdout, r.stderr)))
+
+    # (k) credentials file gone + matching host: hint on stderr, exit 1, no token
+    os.rename(cred_file, cred_file + ".bak")
+    r = subprocess.run([helper_script, "get"], cwd="/tmp", env=env, text=True,
+                       input="protocol=https\nhost=example.invalid\n\n",
+                       capture_output=True)
+    check("(k) missing creds + match exits 1", r.returncode == 1, r.stderr)
+    check("(k) hint names `ap setup`", "ap setup" in r.stderr, r.stderr)
+    check("(k) hint names the host", "example.invalid" in r.stderr, r.stderr)
+    check("(k) no token printed", FAKE_TOKEN not in r.stdout + r.stderr)
+    os.rename(cred_file + ".bak", cred_file)
+
     # (g) credentials file gone: error points at `ap setup`, no token
     os.remove(cred_file)
     r = run(["get", "/health"], repo, env)
@@ -206,6 +258,26 @@ def main():
     check("(h) output never prints the token", FAKE_TOKEN not in combined, combined)
     check("(h) isolated HOME gets no credentials file",
           not os.path.exists(os.path.join(home2, ".config", "agent-proxy", "credentials")))
+
+    # (m) pre-existing other helper entry kept; ours appended after it
+    home3 = os.path.join(root, "home3")
+    repo3 = os.path.join(root, "repo3")
+    os.makedirs(home3)
+    os.makedirs(repo3)
+    env3 = clean_env(home3)
+    subprocess.run(["git", "init", "-q", repo3], check=True)
+    subprocess.run(["git", "remote", "add", "origin", FAKE_URL], cwd=repo3, check=True)
+    subprocess.run(["git", "config", "--local", "--add", "credential.helper",
+                    "/usr/bin/other-helper"], cwd=repo3, check=True)
+    r = run(["setup"], repo3, env3)
+    check("(m) setup exits 0", r.returncode == 0, r.stderr + r.stdout)
+    helpers3 = helper_list(repo3)
+    helper3_script = os.path.join(home3, ".config", "agent-proxy", "git-credential")
+    expected3 = ["/usr/bin/other-helper", "!'%s'" % helper3_script]
+    check("(m) other helper kept, ours appended after",
+          helpers3 == expected3, repr(helpers3))
+    check("(m) other helper config has no repo path",
+          all(repo_ap_dir not in h and AP not in h for h in helpers3), repr(helpers3))
 
     real_after = sha256_file(REAL_CRED)
     check("real shared credentials file unchanged", real_before == real_after,
