@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""ap-test — repeatable self-check for `ap setup` and `ap git-credential`.
+
+Runs entirely against a throwaway git repo under /tmp and a throwaway HOME, so
+no real proxy token is touched. Pure Python standard library.
+
+    scripts/ap-test            # run every assertion; non-zero exit on failure
+    scripts/ap-test -v         # show each setup run as it goes
+
+Covers the layer-0 acceptance checks that do not need a live broker:
+  (a) credentials file exists, mode 0600, carries BASE and TOKEN
+  (b) `git remote get-url origin` no longer carries the fake token
+  (c) .git/config has no userinfo and credential.helper is set
+  (d) a second `ap setup` leaves the file and the helper list unchanged
+  (e) with the environment cleared, (base, token) resolve from the file alone
+  (f) `ap git-credential get` answers username and password
+  (g) with the credentials file gone, the failure message says to run
+      `ap setup` and never prints the token
+"""
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+AP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ap")
+FAKE_TOKEN = "fake-token-abc"
+FAKE_URL = "https://%s@example.invalid/x.git" % FAKE_TOKEN
+
+failures = []
+verbose = "-v" in sys.argv
+
+
+def check(name, cond, detail=""):
+    if cond:
+        print("PASS  %s" % name)
+    else:
+        print("FAIL  %s  %s" % (name, detail))
+        failures.append(name)
+
+
+def run(args, cwd, env, stdin=None):
+    return subprocess.run([AP] + args, cwd=cwd, env=env, text=True,
+                          input=stdin, capture_output=True)
+
+
+def clean_env(home):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("AGENT_PROXY_")}
+    env["HOME"] = home
+    return env
+
+
+def parse_credentials(path):
+    vals = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
+    return vals
+
+
+def helper_list(repo):
+    return subprocess.run(
+        ["git", "config", "--local", "--get-all", "credential.helper"],
+        cwd=repo, text=True, capture_output=True).stdout.splitlines()
+
+
+def main():
+    if not os.path.exists(AP):
+        print("cannot find sibling script: %s" % AP)
+        return 1
+
+    root = tempfile.mkdtemp(prefix="ap-test-")
+    home = os.path.join(root, "home")
+    repo = os.path.join(root, "repo")
+    os.makedirs(home)
+    os.makedirs(repo)
+    env = clean_env(home)
+
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "remote", "add", "origin", FAKE_URL],
+                   cwd=repo, check=True)
+
+    # --- first setup -----------------------------------------------------
+    r = run(["setup"], repo, env)
+    check("setup exits 0", r.returncode == 0, r.stderr + r.stdout)
+    if verbose:
+        print(r.stdout)
+
+    cred_dir = os.path.join(home, ".config", "agent-proxy")
+    cred_file = os.path.join(cred_dir, "credentials")
+
+    # (a) file exists, 0600, BASE/TOKEN present
+    check("(a) credentials file exists", os.path.isfile(cred_file))
+    if os.path.isfile(cred_file):
+        mode = stat.S_IMODE(os.stat(cred_file).st_mode)
+        check("(a) credentials file mode 0600", mode == 0o600, oct(mode))
+        dmode = stat.S_IMODE(os.stat(cred_dir).st_mode)
+        check("(a) config dir mode 0700", dmode == 0o700, oct(dmode))
+    vals = parse_credentials(cred_file) if os.path.isfile(cred_file) else {}
+    check("(a) BASE recorded", vals.get("BASE") == "https://example.invalid",
+          repr(vals.get("BASE")))
+    check("(a) TOKEN recorded", vals.get("TOKEN") == FAKE_TOKEN,
+          "token must not appear in failures above")
+    check("(a) APP recorded", vals.get("APP") == "doubao", repr(vals.get("APP")))
+
+    # (b) origin no longer carries the token
+    url = subprocess.run(
+        ["git", "remote", "get-url", "origin"], cwd=repo, text=True,
+        capture_output=True, check=True).stdout.strip()
+    check("(b) origin has no fake token", FAKE_TOKEN not in url, url)
+    check("(b) origin is the clean https URL",
+          url == "https://example.invalid/x.git", url)
+
+    # (c) .git/config: no userinfo, helper set
+    with open(os.path.join(repo, ".git", "config"), encoding="utf-8") as f:
+        config = f.read()
+    check("(c) config has no fake token", FAKE_TOKEN not in config)
+    check("(c) config has no userinfo (@host)", "@example.invalid" not in config)
+    helpers = helper_list(repo)
+    check("(c) credential.helper is set", len(helpers) == 1 and helpers[0],
+          repr(helpers))
+
+    # (d) second setup: file and helper list unchanged, no duplicate
+    before = open(cred_file, encoding="utf-8").read()
+    r2 = run(["setup"], repo, env)
+    check("(d) second setup exits 0", r2.returncode == 0, r2.stderr + r2.stdout)
+    after = open(cred_file, encoding="utf-8").read()
+    check("(d) credentials file unchanged", before == after)
+    helpers2 = helper_list(repo)
+    check("(d) helper still one entry", helpers2 == helpers, repr(helpers2))
+
+    # (e) env cleared: resolve (base, token) from the file alone.
+    # The module reads HOME at import time, so point it before loading.
+    os.environ["HOME"] = home
+    for k in ("AGENT_PROXY_TOKEN", "AGENT_PROXY_BASE", "AGENT_PROXY_APP"):
+        os.environ.pop(k, None)
+    loader = importlib.machinery.SourceFileLoader("ap_under_test", AP)
+    spec = importlib.util.spec_from_loader("ap_under_test", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    base, token, app = mod.credentials()
+    check("(e) base from file", base == "https://example.invalid", repr(base))
+    check("(e) token from file", token == FAKE_TOKEN, "token must not leak")
+    check("(e) app from file", app == "doubao", repr(app))
+
+    # (f) helper protocol: get answers username + password
+    r = run(["git-credential", "get"], repo, env,
+            stdin="protocol=https\nhost=example.invalid\n\n")
+    out = r.stdout
+    check("(f) helper get exits 0", r.returncode == 0, r.stderr)
+    check("(f) username=doubao", "username=doubao" in out, out)
+    check("(f) password=<token>", "password=" + FAKE_TOKEN in out, out)
+
+    # store / erase accept and exit 0 without printing anything sensitive
+    for action in ("store", "erase"):
+        r = run(["git-credential", action], repo, env,
+                stdin="protocol=https\nhost=example.invalid\n\n")
+        check("helper %s exits 0" % action, r.returncode == 0, r.stderr)
+        check("helper %s prints no token" % action,
+              FAKE_TOKEN not in r.stdout + r.stderr)
+
+    # (g) credentials file gone: error points at `ap setup`, no token
+    os.remove(cred_file)
+    r = run(["get", "/health"], repo, env)
+    combined = r.stdout + r.stderr
+    check("(g) missing credentials exits non-zero", r.returncode != 0)
+    check("(g) message says to run `ap setup`", "ap setup" in combined, combined)
+    check("(g) message never prints the token", FAKE_TOKEN not in combined)
+
+    shutil.rmtree(root, ignore_errors=True)
+
+    if failures:
+        print("\n%d check(s) failed: %s" % (len(failures), ", ".join(failures)))
+        return 1
+    print("\nall ap-test checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

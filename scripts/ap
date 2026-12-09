@@ -14,41 +14,128 @@ to be squeezed into a shell argument.
 Where the token and the server come from, in order:
     $AGENT_PROXY_TOKEN      the token (never printed)
     $AGENT_PROXY_BASE       the server, e.g. https://ap.lumjiel.top
+    ~/.config/agent-proxy/credentials
+                            KEY=VALUE, mode 0600; written by `ap setup`
     git remote origin       both are read from it when the environment is
                             unset, so a clone that can push can also call
+
+`ap setup` moves the token OUT of the clone: the credential goes to the file
+above (0600), the origin URL loses its userinfo, and the clone is told to ask
+`ap git-credential` when git needs a password. A clone whose .git/config no
+longer carries the token cannot leak it when it is copied, zipped or pasted.
+
+    ap setup                # once per clone; idempotent
+    ap git-credential get   # what git calls; not usually run by hand
 
 Only the Python standard library is used. A non-2xx answer is printed as it
 came back and exits 1, so a script can branch on it.
 """
 import argparse
+import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TIMEOUT = 700  # seconds; a deploy through /ops/deploy is the slowest call
+CONFIG_DIR = os.path.expanduser("~/.config/agent-proxy")
+CRED_FILE = os.path.join(CONFIG_DIR, "credentials")
+DEFAULT_APP = "doubao"
+
+CRED_HINT = ("run `ap setup` in this clone, or put the token in %s "
+             "(TOKEN=..., BASE=...)" % CRED_FILE)
+
+
+def read_credentials_file():
+    """{BASE, TOKEN, APP} from ~/.config/agent-proxy/credentials.
+
+    Missing file or unreadable lines give an empty dict; no value is ever
+    invented here.
+    """
+    vals = {}
+    try:
+        with open(CRED_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip()
+    except OSError:
+        return {}
+    return vals
+
+
+def write_credentials(base, token, app):
+    """Write the credentials file with mode 0600 before any byte is written.
+
+    A value that resolves to empty keeps what the file already held, so a
+    second `ap setup` never blanks out a stored credential.
+    """
+    prev = read_credentials_file()
+    base = base or prev.get("BASE")
+    token = token or prev.get("TOKEN")
+    app = app or prev.get("APP") or DEFAULT_APP
+    if not base or not token:
+        sys.exit("ap setup: refusing to write %s without a base and a token" % CRED_FILE)
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(CRED_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("# agent-proxy credentials — written by `ap setup`; do not commit\n")
+        f.write("BASE=%s\n" % base)
+        f.write("TOKEN=%s\n" % token)
+        f.write("APP=%s\n" % app)
+    os.chmod(CRED_FILE, 0o600)  # in case it already existed with a wider mode
 
 
 def from_remote():
-    """(base, token) taken from the origin URL of the current checkout."""
+    """(base, token, app) taken from the origin URL of the current checkout.
+
+    app is the username part of `user:token@host` when it is present, else
+    None. Anything that does not look like a https URL with userinfo yields
+    (None, None, None).
+    """
     try:
         url = subprocess.check_output(
-            ["git", "remote", "get-url", "origin"], text=True, stderr=subprocess.DEVNULL
-        ).strip()
+            ["git", "remote", "get-url", "origin"], text=True,
+            stderr=subprocess.DEVNULL).strip()
     except (OSError, subprocess.CalledProcessError):
-        return None, None
-    m = re.match(r"https://([^@]+)@([^/]+)/", url)
-    if not m:
-        return None, None
-    return "https://" + m.group(2), m.group(1)
+        return None, None, None
+    p = urllib.parse.urlparse(url)
+    if p.scheme != "https" or not p.username or not p.hostname:
+        return None, None, None
+    token = p.password or p.username
+    app = p.username if p.password else None
+    return "https://" + p.hostname, token, app
 
 
 def credentials():
-    base, token = from_remote()
-    return os.environ.get("AGENT_PROXY_BASE") or base, os.environ.get("AGENT_PROXY_TOKEN") or token
+    """Env first, then the 0600 credentials file, then the clone's origin URL.
+
+    The order matters: a clone that has been through `ap setup` carries no
+    token in .git/config, so the file is what answers; a clone that has not
+    still works through from_remote() and keeps working until someone runs
+    `ap setup` — the migration is opt-in per clone.
+    """
+    remote_base, remote_token, remote_app = from_remote()
+    f = read_credentials_file()
+    base = os.environ.get("AGENT_PROXY_BASE") or f.get("BASE") or remote_base
+    token = os.environ.get("AGENT_PROXY_TOKEN") or f.get("TOKEN") or remote_token
+    app = os.environ.get("AGENT_PROXY_APP") or f.get("APP") or remote_app or DEFAULT_APP
+    return base, token, app
+
+
+def fingerprint(token):
+    """Short, non-secret fingerprint shown in place of the token itself."""
+    return hashlib.sha256(token.encode()).hexdigest()[:8]
+
+
+def git(*args, check=True):
+    return subprocess.run(["git"] + list(args), text=True,
+                           capture_output=True, check=check)
 
 
 def read_body(arg):
@@ -64,8 +151,7 @@ def read_body(arg):
 
 def send(base, token, method, path, payload, indent):
     if not base or not token:
-        sys.exit("no server or token: set AGENT_PROXY_BASE and AGENT_PROXY_TOKEN, "
-                 "or run inside a clone whose origin points at the broker")
+        sys.exit("no server or token: " + CRED_HINT)
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(base + path, data=data, method=method)
     req.add_header("Authorization", "Bearer " + token)
@@ -77,12 +163,115 @@ def send(base, token, method, path, payload, indent):
             raw, status = resp.read().decode(), resp.status
     except urllib.error.HTTPError as e:
         raw, status = e.read().decode(), e.code
+    except urllib.error.URLError as e:
+        sys.exit("cannot reach %s: %s — "
+                 "check AGENT_PROXY_BASE, or %s" % (base, e.reason, CRED_HINT))
     try:
         raw = json.dumps(json.loads(raw), ensure_ascii=False, indent=2 if indent else None)
     except ValueError:
         pass  # not JSON (a hook script, a plain body): print it as it came
     print(raw)
+    if status == 401:
+        print("401 unauthorized: the proxy token is missing or invalid — " + CRED_HINT,
+              file=sys.stderr)
+        return 1
     return 0 if 200 <= status < 300 else 1
+
+
+def cmd_setup():
+    """Move the origin token into the 0600 credentials file; keep it idempotent."""
+    ap_path = os.path.realpath(__file__)
+    try:
+        url = git("remote", "get-url", "origin").stdout.strip()
+    except subprocess.CalledProcessError:
+        sys.exit("ap setup: this checkout has no origin remote; "
+                 "add one before running setup")
+    p = urllib.parse.urlparse(url)
+    if p.scheme != "https" or not p.hostname:
+        sys.exit("ap setup: origin %s is not an https URL; leaving it as-is" % url)
+
+    remote_token = (p.password or p.username) if p.username else None
+    remote_user = p.username if p.password else None
+    remote_base = "https://" + p.hostname
+
+    f = read_credentials_file()
+    env_base = os.environ.get("AGENT_PROXY_BASE") or None
+    env_token = os.environ.get("AGENT_PROXY_TOKEN") or None
+    env_app = os.environ.get("AGENT_PROXY_APP") or None
+
+    # The clone's own origin token wins over the environment, so setup keeps
+    # the identity this checkout was pushing as; env/file only fill the gaps.
+    token = remote_token or env_token or f.get("TOKEN")
+    base = remote_base or env_base or f.get("BASE")
+    app = remote_user or env_app or f.get("APP") or DEFAULT_APP
+    if not token:
+        sys.exit("ap setup: no proxy token in the origin URL, $AGENT_PROXY_TOKEN, "
+                 "or %s. Put it there as TOKEN=... (0600) before pushing." % CRED_FILE)
+    if not base:
+        sys.exit("ap setup: no proxy base URL in the origin URL, $AGENT_PROXY_BASE, "
+                 "or %s." % CRED_FILE)
+
+    rewritten = False
+    if p.username:
+        clean = "https://%s%s" % (p.hostname, p.path)
+        git("remote", "set-url", "origin", clean)
+        rewritten = True
+
+    write_credentials(base, token, app)
+
+    helper_cmd = "!'%s' git-credential" % ap_path
+    existing = git("config", "--local", "--get-all", "credential.helper",
+                   check=False).stdout.splitlines()
+    if helper_cmd not in existing:
+        others = [e for e in existing if e != helper_cmd]
+        git("config", "--local", "--unset-all", "credential.helper", check=False)
+        for entry in others:
+            git("config", "--local", "--add", "credential.helper", entry)
+        git("config", "--local", "--add", "credential.helper", helper_cmd)
+
+    print("ap setup:")
+    print("  base:            %s" % base)
+    print("  credentials:     %s (0600)" % CRED_FILE)
+    print("  app:             %s" % app)
+    print("  token fingerprint: %s" % fingerprint(token))
+    print("  origin:          %s" % ("rewritten without userinfo" if rewritten
+                                    else "already clean, left as-is"))
+    print("  credential.helper: %s" % helper_cmd)
+    return 0
+
+
+def read_git_credential_input():
+    """key=value lines on stdin, as the git credential helper protocol sends."""
+    vals = {}
+    for line in sys.stdin.read().splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v
+    return vals
+
+
+def cmd_git_credential(action):
+    """Implement the git credential helper: get / store / erase.
+
+    `get` answers username + password; `store` and `erase` accept and forget
+    (the broker hands out one long-lived token per APP, there is nothing to
+    cache server-side here). No token is ever printed on stderr.
+    """
+    base, token, app = credentials()
+    if action in ("store", "erase"):
+        return 0
+    if action != "get":
+        return 1
+    inp = read_git_credential_input()
+    host = inp.get("host")
+    if base and host:
+        if urllib.parse.urlparse(base).hostname != host:
+            return 1  # another host: this helper has no credential for it
+    if not token:
+        return 1
+    print("username=%s" % app)
+    print("password=%s" % token)
+    return 0
 
 
 def main(argv=None):
@@ -109,9 +298,17 @@ def main(argv=None):
     x.add_argument("body", nargs="?")
     x.add_argument("--platform", default="github", choices=["github", "gitee"])
 
-    args = p.parse_args(argv)
-    base, token = credentials()
+    sub.add_parser("setup", help="move the clone's origin token into the 0600 credentials file")
+    gc = sub.add_parser("git-credential", help="git credential helper; not usually run by hand")
+    gc.add_argument("action", choices=["get", "store", "erase"])
 
+    args = p.parse_args(argv)
+    base, token, app = credentials()
+
+    if args.verb == "setup":
+        return cmd_setup()
+    if args.verb == "git-credential":
+        return cmd_git_credential(args.action)
     if args.verb == "get":
         return send(base, token, "GET", args.path, None, args.indent)
     if args.verb == "call":
