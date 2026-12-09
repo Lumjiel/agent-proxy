@@ -418,6 +418,14 @@ def cmd_git_credential(action):
     host_lower = host.lower()
     fp = fingerprint(token) if token else ""
 
+    if action == "fingerprint":
+        # Diagnostic-only: fingerprint on stdout, never the ticket itself.
+        if not token:
+            print("fingerprint: no token; run `ap setup` or restore %s" % CRED_FILE,
+                  file=sys.stderr)
+            return 1
+        print("fingerprint=%s" % fp)
+        return 0
     if action == "erase":
         if fp:
             now = int(time.time())
@@ -463,8 +471,24 @@ def _ticket_host(base):
     return urllib.parse.urlparse(base).hostname or ""
 
 
+def _helper_fingerprint(script_path):
+    """Run the helper's fingerprint action; return its fp8, or None if unavailable."""
+    try:
+        p = subprocess.run([script_path, "fingerprint"], text=True,
+                           capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in p.stdout.splitlines():
+        if line.startswith("fingerprint="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
 def _probe_helper(entry, probe_host):
-    """Run one helper entry with a probe; True if it answers a password."""
+    """Probe a non-our helper with the fingerprint action; True if it can supply a ticket.
+
+    Never calls `get`: the probe must not receive a ticket plaintext on stdout.
+    """
     entry = entry.strip()
     if entry.startswith("!"):
         cmd = ["sh", "-c", entry[1:]]
@@ -473,12 +497,12 @@ def _probe_helper(entry, probe_host):
     if not cmd:
         return False
     try:
-        p = subprocess.run(cmd, text=True,
+        p = subprocess.run(cmd + ["fingerprint"], text=True,
                            input="protocol=https\nhost=%s\n\n" % probe_host,
                            capture_output=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return False
-    return "password=" in p.stdout
+    return "fingerprint=" in p.stdout
 
 
 def _classify_rehearsal(text):
@@ -591,18 +615,14 @@ def cmd_doctor(verbose=False, as_json=False):
             occupied = entry
             break
     if occupied:
-        add("helper", "❌", "被 %s 抢占：它先吐出了密码" % occupied,
+        add("helper", "❌", "被 %s 抢占：它先供出了凭据" % occupied,
             "把该 helper 移除，或排在我方 helper 之后")
     elif not ours:
         add("helper", "❌", "未安装我方 helper",
             "跑 `ap setup` 把 %s 写进 credential.helper" % HELPER_SCRIPT)
     else:
-        ours_ok = os.path.isfile(HELPER_SCRIPT)
-        if ours_ok:
-            p = subprocess.run([HELPER_SCRIPT, "get"], text=True,
-                               input="protocol=https\nhost=%s\n\n" % probe_host,
-                               capture_output=True, timeout=15)
-            ours_ok = "password=" in p.stdout
+        ours_ok = os.path.isfile(HELPER_SCRIPT) and \
+            _helper_fingerprint(HELPER_SCRIPT) is not None
         if not ours_ok:
             add("helper", "❌", "我方 helper 取不到票", "检查凭据文件与 host 绑定")
         else:
@@ -684,7 +704,7 @@ def main(argv=None):
     setup_p.add_argument("--local-only", action="store_true",
                          help="keep the helper in this clone's local config instead of the global config")
     gc = sub.add_parser("git-credential", help="git credential helper; not usually run by hand")
-    gc.add_argument("action", choices=["get", "store", "erase"])
+    gc.add_argument("action", choices=["get", "store", "erase", "fingerprint"])
     doctor = sub.add_parser(
         "doctor",
         help="diagnose why a push fails",

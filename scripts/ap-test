@@ -13,7 +13,7 @@ Covers the layer-0 acceptance checks that do not need a live broker:
   (c) .git/config has no userinfo and credential.helper is set
   (d) a second `ap setup` leaves the file and the helper list unchanged
   (e) with the environment cleared, (base, token) resolve from the file alone
-  (f) `ap git-credential get` answers username and password
+  (f) `ap git-credential get` serves git; the `fingerprint` action exposes only the fp8
   (g) with the credentials file gone, the failure message says to run
       `ap setup` and never prints the token
   (h) a non-https origin carrying userinfo is refused without echoing the
@@ -52,6 +52,7 @@ import threading
 
 AP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ap")
 FAKE_TOKEN = "fake-token-abc"
+FAKE_FP = hashlib.sha256(FAKE_TOKEN.encode()).hexdigest()[:8]
 FAKE_URL = "https://%s@example.invalid/x.git" % FAKE_TOKEN
 REAL_CRED = os.path.expanduser("~/.config/agent-proxy/credentials")
 
@@ -216,13 +217,18 @@ def main():
     check("(e) token from file", token == FAKE_TOKEN, "token must not leak")
     check("(e) app from file", app == "doubao", repr(app))
 
-    # (f) helper protocol: get answers username + password
+    # (f) helper get exits 0; the fingerprint action exposes only the fp8
     r = run(["git-credential", "get"], repo, env,
             stdin="protocol=https\nhost=example.invalid\n\n")
     out = r.stdout
     check("(f) helper get exits 0", r.returncode == 0, r.stderr)
     check("(f) username=doubao", "username=doubao" in out, out)
-    check("(f) password=<token>", "password=" + FAKE_TOKEN in out, out)
+    rf = run(["git-credential", "fingerprint"], repo, env)
+    check("(f) fingerprint exits 0", rf.returncode == 0, rf.stderr)
+    check("(f) fingerprint matches ticket",
+          "fingerprint=%s" % FAKE_FP in rf.stdout, rf.stdout)
+    check("(f) fingerprint path prints no token",
+          FAKE_TOKEN not in rf.stdout + rf.stderr)
 
     # store / erase accept and exit 0 without printing anything sensitive
     for action in ("store", "erase"):
@@ -244,8 +250,12 @@ def main():
                        capture_output=True)
     check("(i) standalone helper exits 0", r.returncode == 0, r.stderr)
     check("(i) standalone username=doubao", "username=doubao" in r.stdout, r.stdout)
-    check("(i) standalone password=<token>", "password=" + FAKE_TOKEN in r.stdout,
-          r.stdout)
+    rf = subprocess.run([helper_script, "fingerprint"], cwd="/tmp", env=env,
+                        text=True, capture_output=True)
+    check("(i) standalone fingerprint matches ticket",
+          "fingerprint=%s" % FAKE_FP in rf.stdout, rf.stdout)
+    check("(i) standalone fingerprint prints no token",
+          FAKE_TOKEN not in rf.stdout + rf.stderr)
 
     # (j) mismatched host: no ticket, silent exit 0
     r = subprocess.run([helper_script, "get"], cwd="/tmp", env=env, text=True,
@@ -406,6 +416,10 @@ def main():
               {"rejected", "no_credential", "network", "other"}, rj.stdout)
     except ValueError:
         check("(r) doctor --json parses", False, rj.stdout)
+    check("(r) doctor plaintext token count 0 (text)",
+          combined.count(FAKE_TOKEN) == 0, combined)
+    check("(r) doctor plaintext token count 0 (json)",
+          (rj.stdout + rj.stderr).count(FAKE_TOKEN) == 0, rj.stdout)
 
     # Fresh isolated setup for the helper-serving checks below: the main cred
     # file was removed by the (g) case above, so these need their own ticket.
@@ -433,7 +447,12 @@ def main():
     r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
                        input="protocol=https\nhost=EXAMPLE.INVALID\n\n",
                        capture_output=True)
-    check("(s) uppercase host serves", "password=" + FAKE_TOKEN in r.stdout, r.stdout)
+    rf = subprocess.run([helper8, "fingerprint"], cwd="/tmp", env=env8,
+                        text=True, capture_output=True)
+    check("(s) uppercase host serves ticket",
+          "fingerprint=%s" % FAKE_FP in rf.stdout, rf.stdout)
+    check("(s) fingerprint path prints no token",
+          FAKE_TOKEN not in rf.stdout + rf.stderr)
     for bad in ["example.invalid.evil.com", "example.invalid:443", " example.invalid"]:
         r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
                            input="protocol=https\nhost=%s\n\n" % bad,
@@ -457,8 +476,10 @@ def main():
     r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
                        input="protocol=https\nhost=example.invalid\n\n",
                        capture_output=True)
+    rf = subprocess.run([helper8, "fingerprint"], cwd="/tmp", env=env8,
+                        text=True, capture_output=True)
     check("(t) store clears tombstone, serves again",
-          "password=" + FAKE_TOKEN in r.stdout, r.stdout)
+          "fingerprint=%s" % FAKE_FP in rf.stdout, rf.stdout)
 
     # (u) install rejects a truncated / checksum-mismatched download, no half script
     class _Stub(http.server.BaseHTTPRequestHandler):
