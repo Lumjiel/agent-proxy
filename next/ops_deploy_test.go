@@ -116,8 +116,49 @@ func TestDeploySaysAFailedDeployRolledItselfBack(t *testing.T) {
 		t.Errorf("exit_code = %v, want 2", out["exit_code"])
 	}
 	note, _ := out["note"].(string)
-	if !strings.Contains(note, "restores the previous file") {
+	if !strings.Contains(note, "rolled this deploy back") {
 		t.Errorf("note = %q, want it to say the machine rolled back by itself", note)
+	}
+}
+
+// A refusal happens before anything is touched, and the answer must not
+// dress it up as a rollback.
+func TestDeploySaysARefusalChangedNothing(t *testing.T) {
+	_, _, ops, admin, _ := opsServer(t)
+	tok := issueApp(t, ops, admin, "personal-agent", "ops", "deploy")
+	t.Setenv("FAKE_SSH_EXIT", "2")
+	t.Setenv("FAKE_SSH_STDERR", "ref deadbeef does not exist in the origin repo")
+
+	_, out := deployCall(t, ops, tok, map[string]interface{}{
+		"host": "nj-1", "project": "agent-proxy", "ref": "main",
+	})
+	note, _ := out["note"].(string)
+	if !strings.Contains(note, "nothing was changed") {
+		t.Errorf("note = %q, want it to say nothing was changed", note)
+	}
+	if strings.Contains(note, "rolled") {
+		t.Errorf("note = %q, want no rollback claim for a refusal", note)
+	}
+}
+
+// Deploying the service the caller is talking through drops the ssh
+// connection: exit 255 says nothing about the outcome, and the answer has to
+// say exactly that instead of claiming a rollback.
+func TestDeploySaysALostConnectionProvesNothing(t *testing.T) {
+	_, _, ops, admin, _ := opsServer(t)
+	tok := issueApp(t, ops, admin, "personal-agent", "ops", "deploy")
+	t.Setenv("FAKE_SSH_EXIT", "255")
+	t.Setenv("FAKE_SSH_STDERR", "building agent-proxy c805268 ...\npreflight ok on port 8799\n")
+
+	_, out := deployCall(t, ops, tok, map[string]interface{}{
+		"host": "nj-1", "project": "agent-proxy", "ref": "main",
+	})
+	note, _ := out["note"].(string)
+	if !strings.Contains(note, "says nothing about the outcome") || !strings.Contains(note, "/health") {
+		t.Errorf("note = %q, want it to say the outcome is unknown and where to check", note)
+	}
+	if strings.Contains(note, "rolled this deploy back") {
+		t.Errorf("note = %q, want no rollback claim when the connection was lost", note)
 	}
 }
 

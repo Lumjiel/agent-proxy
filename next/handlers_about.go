@@ -86,6 +86,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 				"recipe":   "the machine reads /etc/agent-ops/deploy/<project>.recipe: where the code comes from, how it is built, what is replaced, which service is restarted, which health port answers, how the preflight runs",
 				"rails":    "the machine refuses a ref that is not already merged, preflights the new build on a spare port, backs up, swaps atomically, restarts, then requires health and the expected version — and restores the previous file itself if any of that fails",
 				"one_call": "the whole deployment is one host-side command, so a deploy that restarts this very service does not lose its caller and can still roll back",
+				"answer":   "a non-zero exit_code comes with a note that says which of three things happened: the machine refused before touching anything, the machine rolled back by itself, or the connection dropped while the service restarted — in that last case the outcome is unknown, so check GET /health for the version",
 			},
 			"machines": machineList(s.hosts.list()),
 		},
