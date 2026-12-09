@@ -176,5 +176,17 @@ scripts/ap proxy POST /repos/<owner>/<repo>/issues/69/comments -  < body.md   # 
 `BODY` 三种写法：字面 JSON、`@文件`、`-`（stdin）。非 2xx 会原样打印并以退出码 1 结束；`--help` 自解释。
 没有 `scripts/ap` 的项目可以照抄一个：只用 Python 标准库，不存任何凭据。
 
+**建 issue 一次带标签**：创建时就把 `labels` 写进请求体，服务端会保留你的标签并追加 `source:<app>`，
+不用再单独调一次打标签：
+
+```bash
+scripts/ap proxy POST /repos/<owner>/<repo>/issues '{"title":"…","labels":["layer-3","type:feature"],"body":"…"}'
+```
+
+**收尾一条命令**：`scripts/ship <pr 号>` 等检查全绿 → squash 合并 → 删云端与本地分支 → 同步 main →
+`POST /ops/deploy` → 轮询 `/health` 直到版本等于 main 的短 sha。部署自己时 `/ops/deploy` 一定回 255
+（重启把连接断了），所以**版本号是唯一证据**，脚本替你等到它。
+它不关 issue、不写项目文件与路线图——那些要人话。
+
 **新仓库接入**：不用手工建标签、开路线图、写项目文件了——操作者调一次
 `POST /admin/project/init {"owner","repo","goal"}` 就全齐（幂等，重复调用不会改任何已存在的东西）。
