@@ -14,6 +14,8 @@ GET {{SERVER_URL}}/about
 Authorization: Bearer {{PROXY_TOKEN}}
 ```
 
+**再读一次 `GET {{SERVER_URL}}/agents.md`**：这是服务器下发的操作手册（铁律、一次改动的流程、分支与 issue 规范、门禁、刹车）。任何项目接进来都是同一份，不用背。
+
 `/about` 会返回你需要的一切：铁律、记忆仓库位置与结构、全部端点用法、错误处理、协作流程、服务当前状态，以及 `you` 块——你的 APP 身份（app / capability / roles），由服务端按令牌反查。**不要依赖记忆里缓存的端点列表——以 /about 的实时返回为准，新能力会先出现在那里。**
 
 ## 认证

@@ -53,6 +53,8 @@ func (s *server) mainRoutes() http.Handler {
 			s.handleHealth(w, r)
 		case "/about":
 			s.handleAbout(w, r)
+		case "/agents.md":
+			s.handleGuide(w, r)
 		case "/state":
 			s.requireIdentity(s.handleState)(w, r)
 		case "/recall":
