@@ -10,12 +10,16 @@
 #   1. the message ends with a `Source-App: <app>` trailer, <app> shaped like
 #      `claude-code-ios` (lowercase words, single hyphens);
 #   2. it carries an `Issue: #<n>` trailer, and that issue is labelled
-#      `source:<app>` for the same app.
+#      `source:<app>` for the same app;
+#   3. that issue carries exactly one layer label (`layer-0` … `layer-6`) and
+#      exactly one type label (`type:feature` / `type:fix` / `type:spike` /
+#      `type:chore`), so the issue says which layer and which kind of work it
+#      is (issue #79).
 #
 # There is no approval step any more: an agent opens the issue, branches, opens
 # the PR and merges it. What the gate protects is traceability — every change
-# traces back to an app and an issue — plus one operator brake: an issue
-# labelled `hold` refuses everything.
+# traces back to an app, an issue, a layer and a kind — plus one operator
+# brake: an issue labelled `hold` refuses everything.
 #
 # Only commits in <base>..<head> are inspected: history is never rewritten or
 # backfilled (#30 §6). Merge commits are skipped; their content was already
@@ -115,6 +119,37 @@ while IFS= read -r sha; do
   if printf '%s\n' "$labels" | grep -qx 'hold'; then
     fail "$short" "issue #$n 带 hold 标签（操作者刹车）" \
       "这是操作者唯一的合并刹车：等 hold 被摘掉再推；要改方向就先在 issue 里谈清楚"
+    continue
+  fi
+
+  # The issue must say which layer and which kind of work it is: exactly one
+  # layer-N and exactly one type:* (agents_guide.md §6). A label spelled the
+  # wrong way (`layer:3`, `type:bug`) counts as missing, and the message lists
+  # what the issue actually carries.
+  layer_n="$(printf '%s\n' "$labels" | awk '/^layer-[0-6]$/{n++} END{print n+0}')"
+  layer_names="$(printf '%s\n' "$labels" | awk '/^layer-[0-6]$/' | paste -sd, -)"
+  type_n="$(printf '%s\n' "$labels" | awk '/^type:(feature|fix|spike|chore)$/{n++} END{print n+0}')"
+  type_names="$(printf '%s\n' "$labels" | awk '/^type:(feature|fix|spike|chore)$/' | paste -sd, -)"
+  all_names="$(printf '%s\n' "$labels" | paste -sd, -)"
+
+  if [ "$layer_n" -eq 0 ]; then
+    fail "$short" "issue #$n 没带层标签（layer-0 … layer-6 之一；它现在带的标签：${all_names:-无}）" \
+      "给 issue #$n 打一个层标签：layer-0 … layer-6 里挑一个，这条改动属于哪一层"
+    continue
+  fi
+  if [ "$layer_n" -gt 1 ]; then
+    fail "$short" "issue #$n 带了 $layer_n 个层标签（$layer_names）" \
+      "一条 issue 只属于一层：只留一个 layer-N，其余摘掉；要跨层就拆成两条 issue"
+    continue
+  fi
+  if [ "$type_n" -eq 0 ]; then
+    fail "$short" "issue #$n 没带类型标签（type:feature / type:fix / type:spike / type:chore 之一；它现在带的标签：${all_names:-无}）" \
+      "给 issue #$n 打一个类型标签：type:feature / type:fix / type:spike / type:chore"
+    continue
+  fi
+  if [ "$type_n" -gt 1 ]; then
+    fail "$short" "issue #$n 带了 $type_n 个类型标签（$type_names）" \
+      "一条 issue 只做一件事：只留一个 type:*，其余摘掉"
     continue
   fi
   printf '· %s %s → %s, %s ✓\n' "$short" "$subject" "$app" "$issue"

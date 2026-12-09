@@ -121,7 +121,9 @@ Issue: #<n>
 
 1. 有 `Source-App: <app>`（小写单词、单连字符）；
 2. 有 `Issue: #<n>`，且**那条 issue 带着 `source:<app>` 标签，app 与提交信息一致**；
-3. 那条 issue **没有** `hold` 标签。
+3. 那条 issue **恰好一个层标签**（`layer-0` … `layer-6`）；
+4. 那条 issue **恰好一个类型标签**（`type:feature` / `type:fix` / `type:spike` / `type:chore`）；
+5. 那条 issue **没有** `hold` 标签。
 
 **标签那一条只有云端能验**（本地没有平台令牌），所以合并前必须等云端检查跑完。
 
