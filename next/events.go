@@ -102,9 +102,8 @@ func (s *server) appendEvent(owner, repo string, ev event) {
 // recorded as issue_closed, which is what a PATCH on an issue almost always
 // is.
 //
-// Layer 1 (the git channel and /proxy) is not in this binary yet, so nothing
-// calls this today; it is the seam that layer's forwarding code plugs into,
-// and it is tested directly.
+// Layer 1 (the git channel and /proxy) calls this on every forwarded call and
+// every accepted push (issue #67); it is also tested directly.
 func (s *server) observeProxyCall(app, platform, method, path string, status int, ref, bodyState string) {
 	if status/100 != 2 {
 		return

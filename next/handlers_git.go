@@ -144,6 +144,24 @@ func (s *server) handleGit(w http.ResponseWriter, r *http.Request) {
 			if a, worthTelling := pushAlert(r, s.cfg.TrustXFF, fp, src, platform, owner, repo, code, refs, rep, complete); worthTelling {
 				s.notifyCompat(a)
 			}
+			// Objective event (issue #67): only a ref the platform really took
+			// is recorded, with its full name. A refused ref, an unreadable
+			// report, or a broken exchange stays in the audit log alone. This
+			// runs after the reply has streamed out to the client — the audit
+			// log is the synchronous record, the event follows it.
+			if code/100 != 2 || !complete {
+				return
+			}
+			app := ""
+			if src != nil {
+				app = src.App
+			}
+			for _, ref := range refs {
+				if verdict, _, known := rep.verdict(ref.Ref); !known || verdict != "ok" {
+					continue
+				}
+				s.observePush(app, owner, repo, ref.Ref)
+			}
 		}
 	}
 

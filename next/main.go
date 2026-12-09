@@ -2,8 +2,8 @@
 //
 // This binary is the replacement for the current agent-proxy, not a companion:
 // same port, same path, no coexistence. It implements layer 0 (identity),
-// layer 2 (server space), layer 3 (collaboration) and layer 4 (memory);
-// layer 1 lands in a later build, which is why unknown paths answer 404 with
+// layer 1 (code space: the git channel and /proxy), layer 2 (server space),
+// layer 3 (collaboration) and layer 4 (memory); unknown paths answer 404 with
 // "not implemented in this build" instead of pretending to be a gateway.
 package main
 

@@ -115,7 +115,7 @@ APP（永久身份，一个 APP 一个 Token）
 - 客观事件由**服务端自己**从它转发的调用里抽出来追加到 `shared/project/<owner>/<repo>/log-<YYYYMM>`，Agent 不需要记得写日志；日志按月轮转，写不进去绝不影响被描述的那次调用；
 - 明确不做：推送 / webhook / 定时器 / 评审 / 批准 / 交接模板 / 自动过期。冲突就是 409，由 Agent 重读、合并、再写。
 
-**现状限制**：第 1 层（git 通道与 `/proxy`）还不在新二进制里，所以 `pr_merged` / `issue_opened` / `issue_closed` / `branch_pushed` 今天不会自动触发；`observeProxyCall` / `observePush` 是第 1 层要接的接缝，已在本层直接测试。`state_written` 已端到端生效。
+**现状**：第 1 层（git 通道与 `/proxy`）已在二进制里，事件也已接线（issue #67）：`/proxy` 转发成功后调 `observeProxyCall`，git 通道按平台报告里被接受的 ref 调 `observePush`。五类事件全部端到端生效。
 
 ## 五、网页端：横切控制面
 

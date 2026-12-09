@@ -41,7 +41,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"service": "agent-proxy",
-		"layer":   "0 identity (#59) + 2 server space (#60) + 3 collaboration (#61) + 4 memory (#63); layer 1 lands in a later build",
+		"layer":   "0 identity (#59) + 1 code space (#64) + 2 server space (#60) + 3 collaboration (#61) + 4 memory (#63)",
 		"what_it_is": "A self-hosted credential broker. An APP holds one token for this server; the server holds the " +
 			"real GitHub/Gitee credentials and injects them. The APP never sees them.",
 		"you": you,
