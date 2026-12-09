@@ -6,9 +6,17 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
+
+// aboutRecentEvents is how many of the current month's events /about carries
+// inline: enough to see what just happened, small enough that a session start
+// stays cheap. The full log is one call away.
+const aboutRecentEvents = 10
 
 // version is stamped at build time (-ldflags "-X main.version=...").
 var version = "dev"
@@ -27,6 +35,19 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	id, _, ok := s.authenticate(r)
 	s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusOK, "")
 
+	q := r.URL.Query()
+	owner := strings.TrimSpace(q.Get("owner"))
+	repo := strings.TrimSpace(q.Get("repo"))
+	if owner != "" || repo != "" {
+		if owner == "" || repo == "" || !eventsSegRe.MatchString(owner) || !eventsSegRe.MatchString(repo) {
+			s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusBadRequest, "bad owner or repo")
+			writeErrID(w, rid, http.StatusBadRequest,
+				"owner and repo must both be given and may only contain letters, digits, dot, underscore and hyphen: "+
+					"GET /about?owner=Lumjiel&repo=agent-proxy")
+			return
+		}
+	}
+
 	you := map[string]interface{}{
 		"registered": ok,
 		"app":        id.App,
@@ -39,7 +60,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"Ask the operator for a token from POST /admin/token/issue."
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	resp := map[string]interface{}{
 		"service": "agent-proxy",
 		"layer":   "0 identity (#59) + 1 code space (#64) + 2 server space (#60) + 3 collaboration (#61) + 4 memory (#63)",
 		"what_it_is": "A self-hosted credential broker. An APP holds one token for this server; the server holds the " +
@@ -63,7 +84,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 		"endpoints": map[string]string{
 			"GET /health":                "liveness + version + registered APP count",
-			"GET /about":                 "this document",
+			"GET /about":                 "this document; add ?owner=<owner>&repo=<repo> and it also carries that project's file and the last 10 events the server recorded for it, so a session starts with one call",
 			"GET /hooks/pre-push":        "a pre-push hook with your own APP name already in it: install it once per clone and a commit without the Source-App / Issue trailers is refused before the push instead of after",
 			"GET /agents.md":             "the operating manual for every agent: iron rules, the change workflow, branch and issue conventions, the gate. Project-specific additions live in that project's own AGENTS.md",
 			"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
@@ -102,10 +123,8 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 		"collab": map[string]interface{}{
 			"start_work": []string{
-				"GET /state?scope=shared&key=project/<owner>/<repo>   the project file: goal, status, decisions, in_flight, next, blockers",
-				"GET /state?scope=shared&prefix=apps/                  what other APPs say they are good at (self-reported, unverified)",
-				"GET /state?scope=shared&key=inbox/<your app>          tasks someone handed to you",
-				"GET /events?owner=<owner>&repo=<repo>                what the server recorded for that project recently",
+				"GET /about?owner=<owner>&repo=<repo>   one call: who you are, what this build can do, the project file (goal, status, decisions, in_flight, next, blockers) and the last " + fmt.Sprint(aboutRecentEvents) + " events the server recorded for that project",
+				"then: GET /state?scope=shared&prefix=apps/ (what other APPs say they are good at) and GET /state?scope=shared&key=inbox/<your app> (tasks someone handed to you)",
 			},
 			"write_at_key_moments": "after each meaningful step and each merged PR, update in_flight / next / decisions — small increments, never saved up for the end",
 			"expected_rev":         "always send expected_rev when updating an existing key; a 409 means read, merge, retry",
@@ -123,7 +142,81 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 
 		"registered_apps": s.reg.apps(),
 		"request_id":      rid,
-	})
+	}
+
+	if owner != "" {
+		project, projectNote := s.aboutProject(owner, repo)
+		resp["project"] = project
+		if projectNote != "" {
+			resp["project_note"] = projectNote
+		}
+		resp["recent_events"] = s.aboutRecent(owner, repo)
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// aboutProject reads the shared project file for /about. It never fails the
+// call: a missing or unreadable file comes back as null plus a note that says
+// what to do, because /about is a session-start call and refusing to answer
+// would cost more than an empty block.
+func (s *server) aboutProject(owner, repo string) (interface{}, string) {
+	key := fmt.Sprintf("project/%s/%s", owner, repo)
+	rec, found, err := s.state.read(stateSharedScope, key)
+	switch {
+	case err != nil:
+		return nil, "the project file could not be read: " + err.Error()
+	case !found:
+		return nil, "no project file at " + stateSharedScope + "/" + key + " yet; POST /admin/project/init creates it"
+	}
+	return map[string]interface{}{
+		"value":      rec.Value,
+		"key":        stateSharedScope + "/" + key,
+		"rev":        rec.Rev,
+		"updated_at": rec.UpdatedAt,
+		"updated_by": rec.UpdatedBy.App,
+	}, ""
+}
+
+// aboutRecent returns the last few events of the current month, oldest first,
+// with the same key rules as GET /events (documented key first, older key as
+// fallback).
+func (s *server) aboutRecent(owner, repo string) map[string]interface{} {
+	month := time.Now().UTC().Format("200601")
+	out := map[string]interface{}{"month": month}
+	rec, found, key, olderFound, err := s.readEventLog(owner, repo, month)
+	out["key"] = stateSharedScope + "/" + key
+	if olderFound {
+		out["older_key"] = stateSharedScope + "/" + eventsLegacyKey(owner, repo, month)
+	}
+
+	events := make([]json.RawMessage, 0, aboutRecentEvents)
+	switch {
+	case err != nil:
+		out["events"] = events
+		out["note"] = "the event log could not be read: " + err.Error()
+		return out
+	case !found:
+		out["events"] = events
+		out["note"] = "no events were recorded for this month"
+		return out
+	case json.Unmarshal(rec.Value, &events) != nil:
+		out["events"] = make([]json.RawMessage, 0)
+		out["note"] = "the log key holds something that is not an event array; the server left it untouched"
+		return out
+	}
+
+	total := len(events)
+	truncated := total > aboutRecentEvents
+	if truncated {
+		events = events[total-aboutRecentEvents:]
+	}
+	out["events"] = events
+	out["total"] = total
+	out["truncated"] = truncated
+	out["note"] = fmt.Sprintf("the last %d of this month's events, oldest first; the full log is GET /events?owner=%s&repo=%s&month=%s",
+		len(events), owner, repo, month)
+	return out
 }
 
 // machineList renders the machine table for /about: alias + role only. The

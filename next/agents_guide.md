@@ -158,7 +158,7 @@ curl -fsS -H "Authorization: Bearer $AGENT_PROXY_TOKEN" \
 
 ## 十、开工先做这三件事
 
-1. `GET /about` —— 你是谁（`you.app`）、有哪些端点、开工要先读什么、现在有什么记忆。
+1. `GET /about?owner=<owner>&repo=<repo>` —— 一次拿齐：你是谁（`you.app`）、有哪些端点、项目文件（`project`）、这个项目最近 10 条事件（`recent_events`）。不带参数就是原来的纯说明文档。
 2. `GET /agents.md` —— 就是这份手册（说明你正在读它）。
 3. 读项目自己的 `AGENTS.md` 和路线图 issue —— 项目特有的规矩和"接下来做什么"。
 

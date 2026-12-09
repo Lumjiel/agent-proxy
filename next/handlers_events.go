@@ -34,6 +34,31 @@ const (
 	eventsMaxLimit     = 200
 )
 
+// eventsLegacyKey is where events were written before issue #77.
+func eventsLegacyKey(owner, repo, month string) string {
+	return fmt.Sprintf("project/%s/%s/log-%s-%s", owner, repo, month[:4], month[4:])
+}
+
+// readEventLog returns one month's log for a project: the documented
+// log-<YYYYMM> key first, then the older log-<YYYY-MM> key. key is the one
+// that was actually read, olderFound says whether the older key exists.
+func (s *server) readEventLog(owner, repo, month string) (stateRecord, bool, string, bool, error) {
+	key := fmt.Sprintf("project/%s/%s/log-%s", owner, repo, month)
+	legacy := eventsLegacyKey(owner, repo, month)
+	rec, found, err := s.state.read(stateSharedScope, key)
+	if err != nil {
+		return stateRecord{}, false, key, false, err
+	}
+	legacyRec, legacyFound, legacyErr := s.state.read(stateSharedScope, legacy)
+	if legacyErr != nil {
+		legacyFound = false
+	}
+	if !found && legacyFound {
+		return legacyRec, true, legacy, true, nil
+	}
+	return rec, found, key, legacyFound, nil
+}
+
 func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	rid, _ := r.Context().Value(ridKey{}).(string)
 	id, _ := identityFrom(r.Context())
@@ -84,13 +109,11 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 
-	key := fmt.Sprintf("project/%s/%s/log-%s", owner, repo, month)
 	resp := map[string]interface{}{
 		"owner": owner,
 		"repo":  repo,
 		"month": month,
 		"scope": stateSharedScope,
-		"key":   key,
 		"limit": limit,
 		// What this is and is not, said once so no reader mistakes it for a
 		// ledger.
@@ -101,23 +124,16 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// Events written before issue #77 used log-<YYYY-MM>; the documented key is
 	// log-<YYYYMM>. Read the documented key first and say so when an older key
 	// for the same month also exists, instead of pretending it is empty.
-	legacyKey := fmt.Sprintf("project/%s/%s/log-%s-%s", owner, repo, month[:4], month[4:])
+	legacyKey := eventsLegacyKey(owner, repo, month)
 
-	rec, found, err := s.state.read(stateSharedScope, key)
+	rec, found, key, olderFound, err := s.readEventLog(owner, repo, month)
 	if err != nil {
 		s.audit(rid, id.App, "GET", "/events", http.StatusInternalServerError, "read failed")
 		writeErrID(w, rid, http.StatusInternalServerError, err.Error())
 		return
 	}
-	legacyRec, legacyFound, legacyErr := s.state.read(stateSharedScope, legacyKey)
-	if legacyErr != nil {
-		legacyFound = false
-	}
-	if !found && legacyFound {
-		rec, found, key = legacyRec, true, legacyKey
-		resp["key"] = key
-	}
-	if legacyFound {
+	resp["key"] = key
+	if olderFound {
 		resp["older_key"] = legacyKey
 	}
 
@@ -146,9 +162,9 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	case truncated:
 		resp["note"] = fmt.Sprintf("showing the last %d of %d events; raise limit (max %d) or ask for another month",
 			limit, total, eventsMaxLimit)
-	case legacyFound && found && key == legacyKey:
+	case olderFound && found && key == legacyKey:
 		resp["note"] = "this month was recorded under the older log-<YYYY-MM> key; read it with GET /state?scope=shared&key=" + legacyKey
-	case legacyFound:
+	case olderFound:
 		resp["note"] = "events recorded before " + legacyKey + " was retired also exist for this month; read them with GET /state?scope=shared&key=" + legacyKey
 	}
 
