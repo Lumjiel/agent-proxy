@@ -55,6 +55,8 @@ func (s *server) mainRoutes() http.Handler {
 			s.handleAbout(w, r)
 		case "/agents.md":
 			s.handleGuide(w, r)
+		case "/client/ap", "/client/git-credential", "/client/install":
+			s.handleClient(w, r)
 		case "/hooks/pre-push":
 			s.requireIdentity(s.handlePrePushHook)(w, r)
 		case "/state":

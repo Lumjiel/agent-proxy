@@ -1,0 +1,68 @@
+#!/bin/sh
+# agent-proxy installer — fetch `ap` and the credential helper, wire the global
+# git helper. Idempotent; never prints the token.
+#
+# Usage (piped from the broker, or run from a checkout):
+#   curl -fsSL "$BASE/client/install" | sh
+#   AGENT_PROXY_BASE=https://ap.lumjiel.top AGENT_PROXY_TOKEN=... sh install
+#
+# AGENT_PROXY_BASE overrides the broker origin; AGENT_PROXY_TOKEN, when present,
+# is written to the 0600 credentials file (BASE/TOKEN/APP). Without a token the
+# installer only lays down the scripts and the helper; set the token later and
+# run `ap setup` in a clone.
+set -eu
+
+base="${AGENT_PROXY_BASE:-https://ap.lumjiel.top}"
+base="${base%/}"
+bin_dir="${HOME}/.local/bin"
+cfg_dir="${HOME}/.config/agent-proxy"
+helper="${cfg_dir}/git-credential"
+ap_bin="${bin_dir}/ap"
+
+mkdir -p "$bin_dir" "$cfg_dir"
+
+fetch() { # url dest mode
+  curl -fsSL "$1" -o "$2"
+  chmod "$3" "$2"
+}
+
+fetch "$base/client/ap" "$ap_bin" 0755
+fetch "$base/client/git-credential" "$helper" 0700
+
+# Global helper: keep every other entry and its order, drop only ours (the old
+# `scripts/ap git-credential` form or this helper), then append ours once.
+new_helper="!'$helper'"
+existing="$(git config --global --get-all credential.helper 2>/dev/null || true)"
+git config --global --unset-all credential.helper 2>/dev/null || true
+printf '%s\n' "$existing" | while IFS= read -r entry; do
+  [ -n "$entry" ] || continue
+  case "$entry" in
+    *"$helper"*|*"scripts/ap"*) ;; # ours: drop
+    *) git config --global --add credential.helper "$entry" ;;
+  esac
+done
+if ! git config --global --get-all credential.helper 2>/dev/null | grep -Fqx "$new_helper"; then
+  git config --global --add credential.helper "$new_helper"
+fi
+
+if [ -n "${AGENT_PROXY_TOKEN:-}" ]; then
+  cred="$cfg_dir/credentials"
+  app="${AGENT_PROXY_APP:-doubao}"
+  cb="$(printf '%s' "$AGENT_PROXY_TOKEN" | sha256sum | cut -c1-8)"
+  umask 077
+  {
+    echo "# agent-proxy credentials — written by install; do not commit"
+    echo "BASE=${AGENT_PROXY_BASE:-$base}"
+    echo "TOKEN=$AGENT_PROXY_TOKEN"
+    echo "APP=$app"
+  } > "$cred"
+  chmod 0600 "$cred"
+  echo "credentials written: $cred"
+  echo "  app:             $app"
+  echo "  token fingerprint: $cb"
+else
+  echo "next: set AGENT_PROXY_TOKEN, then run \`ap setup\` in a clone"
+fi
+
+echo "installed: $ap_bin"
+echo "helper:    $helper"

@@ -22,8 +22,10 @@ Covers the layer-0 acceptance checks that do not need a live broker:
   (j) a mismatched host gets no output and exit 0
   (k) with the credentials file gone, a matching host exits 1 with a hint
   (l) the helper config points at the config-dir script, never the repo path
-  (m) pre-existing other helper entries are kept, order unchanged
+  (m) pre-existing other helper entries are kept, order unchanged (local + global)
   (n) a second `ap setup` leaves the helper script bytes unchanged
+  (o) `--local-only` keeps the helper in the clone's local config
+  (p) the helper source lives in the sibling scripts/git-credential file
 """
 import hashlib
 import importlib.machinery
@@ -83,10 +85,10 @@ def parse_credentials(path):
     return vals
 
 
-def helper_list(repo):
+def helper_list(scope, repo, env):
     return subprocess.run(
-        ["git", "config", "--local", "--get-all", "credential.helper"],
-        cwd=repo, text=True, capture_output=True).stdout.splitlines()
+        ["git", "config", "--" + scope, "--get-all", "credential.helper"],
+        cwd=repo, env=env, text=True, capture_output=True).stdout.splitlines()
 
 
 def main():
@@ -139,14 +141,14 @@ def main():
     check("(b) origin is the clean https URL",
           url == "https://example.invalid/x.git", url)
 
-    # (c) .git/config: no userinfo, helper set
+    # (c) .git/config: no userinfo; default setup installs the helper globally
     with open(os.path.join(repo, ".git", "config"), encoding="utf-8") as f:
         config = f.read()
     check("(c) config has no fake token", FAKE_TOKEN not in config)
     check("(c) config has no userinfo (@host)", "@example.invalid" not in config)
-    helpers = helper_list(repo)
-    check("(c) credential.helper is set", len(helpers) == 1 and helpers[0],
-          repr(helpers))
+    helpers = helper_list("local", repo, env)
+    global_helpers = helper_list("global", repo, env)
+    check("(c) local config carries no helper", helpers == [], repr(helpers))
 
     # (l) standalone helper in the config dir, 0700; config never points back
     # into the source checkout (decoupling).
@@ -155,13 +157,24 @@ def main():
         hmode = stat.S_IMODE(os.stat(helper_script).st_mode)
         check("(l) helper script mode 0700", hmode == 0o700, oct(hmode))
     expected_helper = "!'%s'" % helper_script
-    check("(l) helper points at config-dir script", helpers == [expected_helper],
-          repr(helpers))
+    check("(l) global helper points at config-dir script",
+          global_helpers == [expected_helper], repr(global_helpers))
     check("(l) helper config has no repo path",
-          all(repo_ap_dir not in h and AP not in h for h in helpers),
-          repr(helpers))
+          all(repo_ap_dir not in h and AP not in h for h in global_helpers),
+          repr(global_helpers))
 
-    # (d) second setup: file, helper script and helper list unchanged, no dup
+    # (p) helper source is the sibling scripts/git-credential; rendered copy
+    # keeps the baked host fallback and resolves the creds path via HOME.
+    source_file = os.path.join(repo_ap_dir, "git-credential")
+    check("(p) sibling helper source file exists", os.path.isfile(source_file))
+    if os.path.isfile(helper_script):
+        rendered = open(helper_script, encoding="utf-8").read()
+        check("(p) broker host baked in",
+              "broker_host='example.invalid'" in rendered, rendered)
+        check("(p) creds path resolves via HOME",
+              '${HOME}/.config/agent-proxy/credentials' in rendered, rendered)
+
+    # (d) second setup: file, helper script and helper lists unchanged, no dup
     before = open(cred_file, encoding="utf-8").read()
     script_before = open(helper_script, encoding="utf-8").read()
     r2 = run(["setup"], repo, env)
@@ -170,8 +183,10 @@ def main():
     check("(d) credentials file unchanged", before == after)
     script_after = open(helper_script, encoding="utf-8").read()
     check("(n) helper script bytes unchanged", script_before == script_after)
-    helpers2 = helper_list(repo)
-    check("(d) helper still one entry", helpers2 == helpers, repr(helpers2))
+    helpers2 = helper_list("local", repo, env)
+    global2 = helper_list("global", repo, env)
+    check("(d) local still empty", helpers2 == [], repr(helpers2))
+    check("(d) global still one entry", global2 == global_helpers, repr(global2))
 
     # (e) env cleared: resolve (base, token) from the file alone.
     # The module reads HOME at import time, so point it before loading.
@@ -259,7 +274,8 @@ def main():
     check("(h) isolated HOME gets no credentials file",
           not os.path.exists(os.path.join(home2, ".config", "agent-proxy", "credentials")))
 
-    # (m) pre-existing other helper entry kept; ours appended after it
+    # (m) pre-existing other helper entries kept, order unchanged; local entry
+    # survives the global install, ours lands in the global config.
     home3 = os.path.join(root, "home3")
     repo3 = os.path.join(root, "repo3")
     os.makedirs(home3)
@@ -271,13 +287,51 @@ def main():
                     "/usr/bin/other-helper"], cwd=repo3, check=True)
     r = run(["setup"], repo3, env3)
     check("(m) setup exits 0", r.returncode == 0, r.stderr + r.stdout)
-    helpers3 = helper_list(repo3)
+    helpers3 = helper_list("local", repo3, env3)
+    global3 = helper_list("global", repo3, env3)
     helper3_script = os.path.join(home3, ".config", "agent-proxy", "git-credential")
-    expected3 = ["/usr/bin/other-helper", "!'%s'" % helper3_script]
-    check("(m) other helper kept, ours appended after",
-          helpers3 == expected3, repr(helpers3))
-    check("(m) other helper config has no repo path",
-          all(repo_ap_dir not in h and AP not in h for h in helpers3), repr(helpers3))
+    check("(m) local other helper kept", helpers3 == ["/usr/bin/other-helper"],
+          repr(helpers3))
+    check("(m) ours landed in global", global3 == ["!'%s'" % helper3_script],
+          repr(global3))
+    check("(m) helper config has no repo path",
+          all(repo_ap_dir not in h and AP not in h
+              for h in helpers3 + global3), repr(helpers3 + global3))
+
+    # (m2) a pre-existing global other helper keeps its order; ours appended after
+    home4 = os.path.join(root, "home4")
+    repo4 = os.path.join(root, "repo4")
+    os.makedirs(home4)
+    os.makedirs(repo4)
+    env4 = clean_env(home4)
+    subprocess.run(["git", "init", "-q", repo4], check=True)
+    subprocess.run(["git", "remote", "add", "origin", FAKE_URL], cwd=repo4, check=True)
+    subprocess.run(["git", "config", "--global", "--add", "credential.helper",
+                    "/usr/bin/global-helper"], cwd=repo4, env=env4, check=True)
+    r = run(["setup"], repo4, env4)
+    check("(m2) setup exits 0", r.returncode == 0, r.stderr + r.stdout)
+    global4 = helper_list("global", repo4, env4)
+    helper4_script = os.path.join(home4, ".config", "agent-proxy", "git-credential")
+    check("(m2) global other kept, ours appended after",
+          global4 == ["/usr/bin/global-helper", "!'%s'" % helper4_script],
+          repr(global4))
+
+    # (o) --local-only keeps the helper in this clone's local config
+    home5 = os.path.join(root, "home5")
+    repo5 = os.path.join(root, "repo5")
+    os.makedirs(home5)
+    os.makedirs(repo5)
+    env5 = clean_env(home5)
+    subprocess.run(["git", "init", "-q", repo5], check=True)
+    subprocess.run(["git", "remote", "add", "origin", FAKE_URL], cwd=repo5, check=True)
+    r = run(["setup", "--local-only"], repo5, env5)
+    check("(o) local-only setup exits 0", r.returncode == 0, r.stderr + r.stdout)
+    local5 = helper_list("local", repo5, env5)
+    global5 = helper_list("global", repo5, env5)
+    helper5_script = os.path.join(home5, ".config", "agent-proxy", "git-credential")
+    check("(o) local helper present", local5 == ["!'%s'" % helper5_script],
+          repr(local5))
+    check("(o) global left empty", global5 == [], repr(global5))
 
     real_after = sha256_file(REAL_CRED)
     check("real shared credentials file unchanged", real_before == real_after,
