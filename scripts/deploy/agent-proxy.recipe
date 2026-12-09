@@ -1,0 +1,27 @@
+# agent-proxy on nj-1 — the recipe the generic deploy in scripts/agent-ops.sh
+# reads (issue #72). The rails live in the script; this file only says what
+# this project is and where it lives. Install it as
+# /etc/agent-ops/deploy/agent-proxy.recipe (root, 0600).
+#
+# The build must write its artifact to $OPS_OUT and stamp $OPS_REF as the
+# version, because the deploy refuses to finish unless the running service
+# reports exactly the sha that was deployed.
+SRC_URL=https://github.com/Lumjiel/agent-proxy.git
+SRC_BRANCH=main
+BUILD_DIR=.
+BUILD_CMD=CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$OPS_REF" -o "$OPS_OUT" ./next
+INSTALL_PATH=/opt/agent-proxy/agent-proxy
+SERVICE=agent-proxy
+HEALTH_PORT=8787
+HEALTH_PATH=/health
+VERSION_FIELD=version
+ENV_FILE=/opt/agent-proxy/.env
+# Preflight runs the NEW binary on a spare port with its own data, audit and
+# event files, so a build that cannot start never reaches the live service.
+PREFLIGHT_PORT=8799
+PREFLIGHT_ENV=LISTEN_ADDR=127.0.0.1:8799 OPS_LISTEN_ADDR=127.0.0.1:8099 DATA_DIR=/var/tmp/ops-preflight/data STATE_DIR=/var/tmp/ops-preflight/state AUDIT_LOG=/var/tmp/ops-preflight/audit.log EVENTS_LOG=/var/tmp/ops-preflight/events.log
+# A root-only credentials file, so no token ever appears on a command line.
+GIT_CREDENTIALS=/etc/agent-ops/git-credentials
+# GitHub is slow from this network without a proxy (issue #22): the same local
+# sing-box the service itself uses.
+HTTPS_PROXY=http://127.0.0.1:7890

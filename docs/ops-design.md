@@ -288,7 +288,7 @@ authorized_keys 中均带 command="/usr/local/bin/agent-ops.sh" 前缀。
 
 **尚未实现**（设计中有、待后续）：
 
-- `deploy` / `restart` 写操作动作（需 ref 校验 + 失败回滚）
+- （已实现）`deploy` / `restart` 写操作动作；`deploy` 现在的形态见第十三节
 - SSH CA 短期证书（进阶项）
 - 按机拆分不同 SSH key（横向隔离）
 
@@ -312,3 +312,62 @@ authorized_keys 中均带 command="/usr/local/bin/agent-ops.sh" 前缀。
 | `pull_request` 上的红 | **不算漂移**：那是门禁在干活，只记为「拦截 N 次」 | `3d1cddd` 故意缺 trailer 被 `protocol-gate` 拦下 |
 
 令牌只从 `PROXY_TOKEN` 或 `~/.agents/agent-proxy.token` 读，不打印、不入日志、不写文件；脚本纯只读。
+
+## 十三、通用部署：代理出栏杆，项目出配方（issue #72）
+
+上文第二、三、五、六节写的是 #31 当时的设计（`scope=ops`、每台机一个 token、`/ops/logs`）。
+现在线上跑的是 `next/`：角色决定能碰哪台机器（`machine-roles`），入口是 `/ops/exec`，
+外加本节的 `/ops/deploy`。**冲突时以本节为准。**
+
+### 13.1 为什么不是"一条条 exec"
+
+手工部署 = 克隆、构建、备用端口自检、备份、原子替换、重启、验证、回滚预案，
+每一步都是一次 `/ops/exec`。两个问题：
+
+1. 这套流程只对一个项目成立，换项目要再写一遍；
+2. 如果被部署的就是代理自己，重启那一步会把调用方一起断掉，剩下的人不知道该回滚还是该等。
+
+所以部署改成**一条主机侧命令**：`deploy <project> <ref> <request_id> [source]`。
+代理只做三件事：查角色、把这一行交给目标机的强制命令脚本、记审计。
+构建、替换、重启、健康检查、回滚全部在目标机那一条命令里完成——
+调用方中途断线也不会留下半新半旧的服务，主机自己会回滚。
+
+### 13.2 栏杆在脚本里，配方在项目里
+
+`scripts/agent-ops.sh` 的 `deploy` 动作读 `/etc/agent-ops/deploy/<project>.recipe`
+（root 0600，严格 `KEY=VALUE` 白名单解析，未知键即失败，**不 source 配方文件**）：
+
+| 键 | 含义 |
+|---|---|
+| `SRC_URL` / `SRC_BRANCH` | 代码从哪来（必须 https） |
+| `BUILD_DIR` / `BUILD_CMD` | 在检出目录的哪一级构建；产物必须写到 `$OPS_OUT`，版本必须用 `$OPS_REF` |
+| `INSTALL_PATH` / `SERVICE` | 替换哪个文件、重启哪个服务 |
+| `HEALTH_PORT` / `HEALTH_PATH` / `VERSION_FIELD` | 健康检查地址（只允许回环）与健康 JSON 里表示版本的字段 |
+| `ENV_FILE` | 服务的环境文件（预检时加载） |
+| `PREFLIGHT_PORT` / `PREFLIGHT_ENV` | 备用端口预检：覆盖监听端口与数据/审计/事件目录，跑起来并通过健康检查才允许替换 |
+| `GIT_CREDENTIALS` / `HTTPS_PROXY` | root 专用凭据文件（令牌不进命令行）与出网代理 |
+
+脚本固定的栏杆，任何项目都享受：
+
+1. ref 必须能解析，且必须是 `origin/<SRC_BRANCH>` 的祖先——**只允许已合并的代码上线**；
+2. 源码目录由脚本自己管（`/var/cache/agent-ops/src/<project>`，缺了就 clone），不再靠人维护；
+3. 构建没有产物 = 失败；
+4. 备用端口预检不过 = 失败，线上一个字节都没动；
+5. 备份 → `install` 到临时名 → `mv` 原子替换 → 重启；
+6. 健康检查 + 版本核对（服务报的版本必须等于部署的 sha）；
+7. 任何一步失败：恢复备份、重启、记一行带 `rolled_back_from` 的审计、非零退出。
+
+代理自己的配方在仓库 `scripts/deploy/agent-proxy.recipe`，安装到主机
+`/etc/agent-ops/deploy/agent-proxy.recipe`——仓库是唯一真源。
+
+### 13.3 代理侧
+
+`POST /ops/deploy {"host","project","ref","timeout"}`：机器与角色检查同 `/ops/exec`；
+`project` 只允许小写字母/数字/连字符（它会变成主机上的文件名），`ref` 只允许 sha 或分支名；
+超时默认 300s、上限 600s。审计记 `path=/ops/deploy`、`host`、`project@ref`。
+非零退出时响应里带一句说明：机器已经自己回滚，不要手工去修半更新的服务。
+
+### 13.4 仍然没解决的
+
+`/ops/exec` 还是 root 任意命令。部署的安全靠"一条命令在主机侧原子完成 + 自带回滚"，
+不是靠权限收敛。把 exec 降到非 root + sudo 白名单是另一件事，单独讨论。
