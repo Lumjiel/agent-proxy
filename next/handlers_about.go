@@ -64,6 +64,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		"endpoints": map[string]string{
 			"GET /health":                "liveness + version + registered APP count",
 			"GET /about":                 "this document",
+			"GET /hooks/pre-push":        "a pre-push hook with your own APP name already in it: install it once per clone and a commit without the Source-App / Issue trailers is refused before the push instead of after",
 			"GET /agents.md":             "the operating manual for every agent: iron rules, the change workflow, branch and issue conventions, the gate. Project-specific additions live in that project's own AGENTS.md",
 			"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
 			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",

@@ -125,6 +125,16 @@ Issue: #<n>
 
 **标签那一条只有云端能验**（本地没有平台令牌），所以合并前必须等云端检查跑完。
 
+**别靠手写 app 名**：每个 clone 装一次服务端生成的 pre-push 钩子，app 名由你的 token 决定，不会写错。
+
+```bash
+curl -fsS -H "Authorization: Bearer $AGENT_PROXY_TOKEN" \
+  <服务器地址>/hooks/pre-push > .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+```
+
+装上之后，缺 `Source-App` 或 `Issue` 的提交在**推之前**就被拒绝，并直接告诉你当前 app 是谁。
+它只是提前报错（`git push --no-verify` 能绕过），权威仍是云端门禁。
+
 没有批准环节：不需要别的 APP 点评审。
 
 ## 九、溯源与刹车
