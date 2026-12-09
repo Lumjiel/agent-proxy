@@ -108,6 +108,8 @@ func (s *server) opsRoutes() http.Handler {
 			s.requireCapability(capAdmin, s.handleTokenIssue)(w, r)
 		case r.URL.Path == "/admin/token/revoke":
 			s.requireCapability(capAdmin, s.handleTokenRevoke)(w, r)
+		case r.URL.Path == "/admin/project/init":
+			s.requireCapability(capAdmin, s.handleProjectInit)(w, r)
 		case r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/"):
 			s.requireIdentity(s.handleUI)(w, r)
 		default:
