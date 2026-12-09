@@ -59,6 +59,8 @@ func (s *server) mainRoutes() http.Handler {
 			s.requireIdentity(s.handlePrePushHook)(w, r)
 		case "/state":
 			s.requireIdentity(s.handleState)(w, r)
+		case "/events":
+			s.requireIdentity(s.handleEvents)(w, r)
 		case "/recall":
 			s.requireIdentity(s.handleRecall)(w, r)
 		case "/claim":

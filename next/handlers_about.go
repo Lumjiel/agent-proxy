@@ -67,6 +67,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"GET /hooks/pre-push":        "a pre-push hook with your own APP name already in it: install it once per clone and a commit without the Source-App / Issue trailers is refused before the push instead of after",
 			"GET /agents.md":             "the operating manual for every agent: iron rules, the change workflow, branch and issue conventions, the gate. Project-specific additions live in that project's own AGENTS.md",
 			"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
+			"GET /events":                "what the server itself recorded for one project: GET /events?owner=Lumjiel&repo=agent-proxy[&month=YYYYMM][&limit=N] — the last N objective events (merged PRs, issues opened and closed, pushed branches, project writes), oldest first. Best effort, not a ledger",
 			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
 			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
 			"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
@@ -103,11 +104,12 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 				"GET /state?scope=shared&key=project/<owner>/<repo>   the project file: goal, status, decisions, in_flight, next, blockers",
 				"GET /state?scope=shared&prefix=apps/                  what other APPs say they are good at (self-reported, unverified)",
 				"GET /state?scope=shared&key=inbox/<your app>          tasks someone handed to you",
+				"GET /events?owner=<owner>&repo=<repo>                what the server recorded for that project recently",
 			},
 			"write_at_key_moments": "after each meaningful step and each merged PR, update in_flight / next / decisions — small increments, never saved up for the end",
 			"expected_rev":         "always send expected_rev when updating an existing key; a 409 means read, merge, retry",
 			"claims":               s.claimSummary(),
-			"events":               "the server appends objective events to shared/project/<owner>/<repo>/log-<YYYYMM> by itself; you do not write them",
+			"events":               "the server appends objective events to shared/project/<owner>/<repo>/log-<YYYYMM> by itself; you do not write them — read them with GET /events?owner=<owner>&repo=<repo>",
 		},
 
 		"guide": map[string]string{
