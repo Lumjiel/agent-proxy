@@ -190,3 +190,27 @@ scripts/ap proxy POST /repos/<owner>/<repo>/issues '{"title":"…","labels":["la
 
 **新仓库接入**：不用手工建标签、开路线图、写项目文件了——操作者调一次
 `POST /admin/project/init {"owner","repo","goal"}` 就全齐（幂等，重复调用不会改任何已存在的东西）。
+
+## 十一、写在哪里：四样东西各归各位
+
+同一件事只写一处，别处只留指针。一句话：**状态进项目文件，教训进记忆，任务进 issue，规矩进文档。**
+
+| 写哪 | 什么时候写 | 例子 |
+|---|---|---|
+| ① 代理端项目文件 `shared/project/<owner>/<repo>` | 进度或状态变了：合并、上线、卡住、等操作者决定 | `in_flight`、`next`、`blockers`、`pending_operator` |
+| ② 代理端记忆 `shared/knowledge/<topic>` | 学到一条以后还会踩的教训或约定 | 「代理令牌没有 workflow scope，碰 `.github/workflows/**` 的 push 一律被拒」 |
+| ③ GitHub issue | 只在要开一件**新活儿**时：有人做、有验收标准、能认领 | 路线图里的一行落成具体 issue |
+| ④ 代码里的文档（本手册、项目 `AGENTS.md`、`README.md`） | 只放规矩，不放状态 | 铁律、流程、命令用法 |
+
+**谁触发**
+
+- **agent 自己会做，不用操作者开口**：每次合并或上线后更新 ①；PR 合并后关掉它引用的 issue 并留结论。
+- **操作者一句话就够**：「记一下」→ ②；「更新状态」→ ①；「立个待办」→ ③；「改规矩」→ ④。
+
+**不许做的**
+
+1. 不为进度、卡点、给操作者看的说明开 issue——那些写进 ① 的 `blockers` / `pending_operator`。
+2. 不把状态写进 ④：文档里的"现在做到哪了"一定会过期，过期了比没写更糟。
+3. 同一件事不写两遍；要引用就写指针（key 名或 issue 号）。
+
+开工时 ① 已经在手边：`GET /about?owner=<owner>&repo=<repo>` 一次返回项目文件与最近 10 条事件。
