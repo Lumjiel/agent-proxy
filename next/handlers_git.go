@@ -78,12 +78,15 @@ func (s *server) handleGit(w http.ResponseWriter, r *http.Request) {
 			"do not put the token in the query string for git; use https://<token>@<server>/git/...")
 		return
 	}
-	fp, _, scope, ok := s.authenticateHash(r)
+	id, fp, _, scope, kind, ok := s.authenticateDetailed(r)
 	if !ok {
 		s.auditCompat(rid, fp, platform, r.Method, logPath, http.StatusUnauthorized, "auth-denied")
 		// git only sends credentials after a 401 that advertises Basic.
 		w.Header().Set("WWW-Authenticate", `Basic realm="agent-proxy"`)
 		writeErrID(w, rid, http.StatusUnauthorized, "unauthorized: the proxy token is the git password")
+		return
+	}
+	if s.gateSelfAuth(w, r, id, kind) {
 		return
 	}
 	// A push is the two receive-pack exchanges. ro tokens may clone and fetch.

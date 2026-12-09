@@ -331,6 +331,39 @@ func (r *registry) remove(app string) (registryEntry, error) {
 	return e, nil
 }
 
+// rotate replaces one APP's root ticket. The new registry file is written
+// before the live maps swap; if that write fails the running table — and so
+// the old ticket — stays untouched. Only after the file lands are the maps
+// swapped and the old hash dropped.
+func (r *registry) rotate(app, newHash string) (old registryEntry, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	old, ok := r.byApp[app]
+	if !ok {
+		return registryEntry{}, fmt.Errorf("app %q is not registered", app)
+	}
+	for h := range r.byHash {
+		if h == newHash {
+			return registryEntry{}, errors.New("this token hash is already registered")
+		}
+	}
+	next := make([]registryEntry, 0, len(r.order))
+	for _, x := range r.order {
+		if x.App == app {
+			x.Hash = newHash
+		}
+		next = append(next, x)
+	}
+	if err := r.writeLocked(next); err != nil {
+		return registryEntry{}, err
+	}
+	r.order = next
+	r.byApp[app] = registryEntry{Hash: newHash, identity: old.identity, Line: old.Line}
+	delete(r.byHash, old.Hash)
+	r.byHash[newHash] = old.identity
+	return old, nil
+}
+
 func cleanRoles(roles []string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}

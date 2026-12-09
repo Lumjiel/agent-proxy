@@ -64,8 +64,8 @@ func TestAboutReportsTheServerResolvedIdentity(t *testing.T) {
 	}
 
 	model, _ := out["identity_model"].(map[string]interface{})
-	if model == nil || model["no_session"] == nil || model["no_device"] == nil {
-		t.Errorf("identity_model must state no_session and no_device: %v", out["identity_model"])
+	if model == nil || model["session"] == nil || model["no_device"] == nil {
+		t.Errorf("identity_model must state the session model and no_device: %v", out["identity_model"])
 	}
 }
 
@@ -74,11 +74,18 @@ func TestAdminCallsNeedTheAdminCapability(t *testing.T) {
 	rw := issueApp(t, ops, admin, "personal-agent", "rw")
 	opsTok := issueApp(t, ops, admin, "deploy-bot", "ops")
 
-	for _, tok := range []string{rw, opsTok, "stranger", ""} {
+	for _, tok := range []string{rw, opsTok} {
 		status, out := call(t, ops, http.MethodPost, "/admin/token/issue", tok,
 			map[string]interface{}{"app": "new-app", "capability": "ro"})
 		if status != http.StatusForbidden {
 			t.Errorf("token %q: status = %d, want 403 (body %v)", tok, status, out)
+		}
+	}
+	for _, tok := range []string{"stranger", ""} {
+		status, out := call(t, ops, http.MethodPost, "/admin/token/issue", tok,
+			map[string]interface{}{"app": "new-app", "capability": "ro"})
+		if status != http.StatusUnauthorized {
+			t.Errorf("token %q: status = %d, want 401 (body %v)", tok, status, out)
 		}
 	}
 	if apps := registeredAppsVia(t, ts, admin); len(apps) != 2 {
@@ -97,8 +104,8 @@ func registeredAppsVia(t *testing.T, ts *httptest.Server, admin string) []interf
 func TestUnregisteredTokenIsAuditedWithAFingerprintNotTheToken(t *testing.T) {
 	s, ts, _, _ := newTestServer(t)
 
-	if status, _ := call(t, ts, http.MethodGet, "/state", "stranger-token", nil); status != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403", status)
+	if status, _ := call(t, ts, http.MethodGet, "/state", "stranger-token", nil); status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", status)
 	}
 	raw, err := os.ReadFile(s.cfg.AuditFile)
 	if err != nil {
@@ -111,7 +118,7 @@ func TestUnregisteredTokenIsAuditedWithAFingerprintNotTheToken(t *testing.T) {
 	if !strings.Contains(line, fingerprint(hashToken("stranger-token"))) {
 		t.Errorf("audit line lacks the token fingerprint: %s", line)
 	}
-	if !strings.Contains(line, "unregistered-token") {
+	if !strings.Contains(line, "auth-denied") {
 		t.Errorf("audit line lacks the reason: %s", line)
 	}
 }

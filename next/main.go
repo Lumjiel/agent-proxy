@@ -36,6 +36,8 @@ type server struct {
 	log       *auditLog
 	guard     *authGuard
 	adminHash string
+	sessions  *sessionStore
+	revoked   *revokedSet
 }
 
 // mainRoutes serves the everyday surface. The dangerous endpoints are not
@@ -73,6 +75,10 @@ func (s *server) mainRoutes() http.Handler {
 			s.requireIdentity(s.handleCommit)(w, r)
 		case "/append":
 			s.requireIdentity(s.handleAppend)(w, r)
+		case "/auth/token":
+			s.requireIdentity(s.handleAuthToken)(w, r)
+		case "/auth/token/rotate":
+			s.requireIdentity(s.handleRotate)(w, r)
 		case "/batch-read":
 			s.requireIdentity(s.handleBatchRead)(w, r)
 		case "/proxy":
@@ -110,6 +116,8 @@ func (s *server) opsRoutes() http.Handler {
 			s.requireCapability(capAdmin, s.handleTokenIssue)(w, r)
 		case r.URL.Path == "/admin/token/revoke":
 			s.requireCapability(capAdmin, s.handleTokenRevoke)(w, r)
+		case r.URL.Path == "/admin/session/revoke":
+			s.requireCapability(capAdmin, s.handleSessionRevoke)(w, r)
 		case r.URL.Path == "/admin/project/init":
 			s.requireCapability(capAdmin, s.handleProjectInit)(w, r)
 		case r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/"):
@@ -188,6 +196,8 @@ func newServer(cfg *config, adminHash string) (*server, error) {
 		log:       al,
 		guard:     newAuthGuard(cfg.AuthFailWindow, cfg.AuthFailMax, cfg.AlertURL, cfg.AlertCooldown),
 		adminHash: adminHash,
+		sessions:  newSessionStore(),
+		revoked:   newRevokedSet(),
 	}, nil
 }
 

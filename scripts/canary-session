@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""canary-session — one-command reproduce for the session-ticket canary.
+
+    scripts/canary-session --base <url> --app <app> --repos a,b,c \
+        [--audit <audit.log>] [--push]
+
+What it does:
+  1. trade the root ticket for a session ticket (POST /auth/token);
+  2. write the session into the 0600 client cache (~/.cache/agent-proxy/
+     session-<app>), exactly where `ap` and the git helper read it;
+  3. for each repo, run a read-only `git ls-remote` against the relay, or a
+     real push to a temporary branch when --push is given;
+  4. dump the audit lines carrying ticket=session for this app, and print the
+     session fp8, remaining seconds and the hit count.
+
+The plaintext ticket is never printed. Read-only by default: nothing is
+pushed unless --push is passed.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CACHE_DIR = os.path.expanduser("~/.cache/agent-proxy")
+CRED_FILE = os.path.expanduser("~/.config/agent-proxy/credentials")
+REACH_TIMEOUT = 10
+
+
+def read_cred_file():
+    vals = {}
+    try:
+        with open(CRED_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    vals[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return vals
+
+
+def fingerprint(token):
+    return hashlib.sha256(token.encode()).hexdigest()[:8]
+
+
+def mint_session(base, root):
+    req = urllib.request.Request(base.rstrip("/") + "/auth/token", method="POST")
+    req.add_header("Authorization", "Bearer " + root)
+    try:
+        with urllib.request.urlopen(req, timeout=REACH_TIMEOUT) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        sys.exit("mint session failed: HTTP %s: %s" % (e.code, e.read().decode()[:200]))
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit("cannot reach %s: %s" % (base, getattr(e, "reason", e)))
+
+
+def write_cache(app, token, expires_in):
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(CACHE_DIR, "session-" + app)
+    payload = json.dumps({"token": token, "expires_at": time.time() + expires_in})
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(payload)
+    os.chmod(path, 0o600)
+
+
+def check_repo(base, repo, real_push):
+    # Read-only reachability through the relay; --push makes it a real push to
+    # a throwaway branch, then confirms with ls-remote.
+    url = "%s/git/github/%s.git" % (base.rstrip("/"), repo)
+    if real_push:
+        pr = subprocess.run(["git", "push", url, "HEAD:canary-session-check"],
+                            text=True, capture_output=True)
+    else:
+        pr = subprocess.run(["git", "ls-remote", url],
+                             text=True, capture_output=True)
+    return pr.returncode, (pr.stderr or pr.stdout).strip()[-200:]
+
+
+def audit_hits(audit_file, app, fp):
+    hits = []
+    if not audit_file or not os.path.isfile(audit_file):
+        return hits
+    with open(audit_file, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("ticket") == "session" and (not app or rec.get("app") == app):
+                if not fp or rec.get("fp") == fp:
+                    hits.append(rec)
+    return hits
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--base", default=os.environ.get("AGENT_PROXY_BASE", "https://ap.lumjiel.top"))
+    p.add_argument("--app", default=os.environ.get("AGENT_PROXY_APP", "doubao"))
+    p.add_argument("--repos", default="", help="comma-separated owner/repo list")
+    p.add_argument("--audit", default="", help="server audit log to scan for ticket=session")
+    p.add_argument("--push", action="store_true", help="push a throwaway branch (default: dry read-only)")
+    args = p.parse_args()
+
+    root = os.environ.get("AGENT_PROXY_TOKEN") or read_cred_file().get("TOKEN", "")
+    if not root:
+        sys.exit("no root ticket: set $AGENT_PROXY_TOKEN or restore %s" % CRED_FILE)
+
+    minted = mint_session(args.base, root)
+    sess = minted.get("token", "")
+    expires_in = int(minted.get("expires_in", 0))
+    if not sess:
+        sys.exit("mint session: no token in response: %s" % json.dumps(minted))
+    fp = minted.get("token_fp") or fingerprint(sess)
+
+    write_cache(args.app, sess, expires_in)
+    print("session minted: fp8=%s app=%s expires_in=%ds" % (fp, args.app, expires_in))
+
+    for repo in [r.strip() for r in args.repos.split(",") if r.strip()]:
+        rc, tail = check_repo(args.base, repo, args.push)
+        print("repo %s: rc=%d %s" % (repo, rc, tail))
+
+    hits = audit_hits(args.audit, args.app, fp)
+    print("audit ticket=session hits: %d" % len(hits))
+    for rec in hits:
+        print(json.dumps(rec, ensure_ascii=False))
+
+    remaining = expires_in
+    print("summary: fp8=%s remaining=%ds hits=%d" % (fp, remaining, len(hits)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

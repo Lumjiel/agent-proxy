@@ -88,8 +88,8 @@ func TestRevokeStopsTheTokenForEveryCall(t *testing.T) {
 		t.Errorf("revoked = %v, want personal-agent", out["revoked"])
 	}
 
-	if status, _ := call(t, ts, http.MethodGet, "/nope", tok, nil); status != http.StatusForbidden {
-		t.Errorf("after revoke: status = %d, want 403", status)
+	if status, _ := call(t, ts, http.MethodGet, "/nope", tok, nil); status != http.StatusUnauthorized {
+		t.Errorf("after revoke: status = %d, want 401", status)
 	}
 	// /about still answers — it is how the app finds out it was revoked.
 	_, about := call(t, ts, http.MethodGet, "/about", tok, nil)

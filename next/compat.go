@@ -29,13 +29,24 @@ const (
 type tokenScope = capability
 
 // authenticateHash resolves the caller the old way: fingerprint, hash,
-// capability. Ported handlers use it exactly as they did before.
+// capability. It goes through the unified resolver, so root and session
+// tickets resolve to the same identity model.
 func (s *server) authenticateHash(r *http.Request) (fp, hash string, scope capability, ok bool) {
-	id, h, ok := s.authenticate(r)
-	if !ok {
-		return "", h, "", false
+	res := s.resolveToken(r)
+	if !res.ok {
+		return "", res.hash, "", false
 	}
-	return fingerprint(h), h, id.Cap, true
+	return fingerprint(res.hash), res.hash, res.id.Cap, true
+}
+
+// authenticateDetailed resolves the caller and also returns the ticket kind
+// and identity, for handlers that need more than the legacy four values.
+func (s *server) authenticateDetailed(r *http.Request) (id identity, fp, hash string, scope capability, kind string, ok bool) {
+	res := s.resolveToken(r)
+	if !res.ok {
+		return identity{}, fingerprint(res.hash), res.hash, "", res.kind, false
+	}
+	return res.id, fingerprint(res.hash), res.hash, res.id.Cap, res.kind, true
 }
 
 // authenticate resolves the caller without identity context injection, for
@@ -79,15 +90,19 @@ func (si sourceIdentity) line() string {
 func (si sourceIdentity) label() string { return "source:" + si.App }
 
 // sourceForRequest resolves the APP behind a token hash (ported handlers).
+// Root tickets hit the registry; session tickets hit the memory session table,
+// so attribution works for both kinds.
 func (s *server) sourceForRequest(hash string) (sourceIdentity, bool) {
 	if hash == "" || hash == "-" {
 		return sourceIdentity{}, false
 	}
-	id, ok := s.reg.lookup(strings.ToLower(hash))
-	if !ok {
-		return sourceIdentity{}, false
+	if id, ok := s.reg.lookup(strings.ToLower(hash)); ok {
+		return sourceIdentity{App: id.App}, true
 	}
-	return sourceIdentity{App: id.App}, true
+	if id, _, _, ok := s.sessions.lookup(hash); ok {
+		return sourceIdentity{App: id.App}, true
+	}
+	return sourceIdentity{}, false
 }
 
 // registeredApps lists the source apps currently in the registry, sorted.
@@ -104,7 +119,8 @@ func (r *registry) appByFingerprint(fp string) string {
 	return id.App
 }
 
-// appByFingerprintEntry resolves a fingerprint to the full identity.
+// appByFingerprintEntry resolves a fingerprint to the full identity. Root
+// tickets are scanned in the registry; session tickets in the session table.
 func (r *registry) appByFingerprintEntry(fp string) (identity, bool) {
 	if fp == "" || fp == "-" {
 		return identity{}, false
@@ -119,10 +135,23 @@ func (r *registry) appByFingerprintEntry(fp string) (identity, bool) {
 	return identity{}, false
 }
 
+// ticketKindForFP attributes an audit line to root or session without ever
+// touching the plaintext.
+func (s *server) ticketKindForFP(fp string) string {
+	if _, ok := s.reg.appByFingerprintEntry(fp); ok {
+		return "root"
+	}
+	if s.sessions.hasFP(fp) {
+		return "session"
+	}
+	return ""
+}
+
 // auditCompat adapts the ported handlers' audit calls (fingerprint +
 // platform) onto the new audit line. The platform rides inside the note: the
 // new format has no platform column, and losing it entirely would make
-// git-vs-REST harder to tell apart when reading the log.
+// git-vs-REST harder to tell apart when reading the log. The ticket kind and
+// fp8 are recorded alongside, so a push's credential kind is auditable.
 func (s *server) auditCompat(rid, fp, platform, method, path string, status int, note string) {
 	if platform != "" && platform != "-" {
 		if note != "" {
@@ -132,7 +161,7 @@ func (s *server) auditCompat(rid, fp, platform, method, path string, status int,
 		}
 	}
 	app := s.reg.appByFingerprint(fp)
-	s.audit(rid, app, method, path, status, note)
+	s.auditAuth(rid, app, method, path, status, note, s.ticketKindForFP(fp), fp)
 }
 
 // notifyCompat forwards ported alerts to the registry-backed notifier.

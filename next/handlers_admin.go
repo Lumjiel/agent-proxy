@@ -93,6 +93,7 @@ func (s *server) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
 		writeErrID(w, rid, http.StatusNotFound, err.Error())
 		return
 	}
+	s.revoked.add(e.Hash)
 	s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusOK, "revoked "+req.App+" fp="+fingerprint(e.Hash))
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
