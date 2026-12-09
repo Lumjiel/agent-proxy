@@ -50,11 +50,25 @@ GitHub 打开 `.github/workflows/ci.yml` → 编辑 → 在 `jobs:` 末尾粘贴
 
 1. 末尾有 `Source-App: <app>`（`^[a-z0-9]+(-[a-z0-9]+)*$`）；
 2. 有 `Issue: #<n>`，且该 issue 带 `source:<app>`——与 trailer 的 app 一致；
-3. 该 issue 不带 `hold`（操作者刹车）。
+3. 该 issue **恰好一个**层标签（`layer-0` … `layer-6`）；
+4. 该 issue **恰好一个**类型标签（`type:feature` / `type:fix` / `type:spike` / `type:chore`）；
+5. 该 issue 不带 `hold`（操作者刹车）。
 
 不检查批准（issue #56）：没有 `approved` 标签要求，也没有 `verdict:` 评论规则。
 
 任何一条不满足，job 变红并逐条指出「哪条 commit、破了哪条规则、怎么修」，所以 PR 合不了。
+
+第 3、4 条是 issue #79 加的：手册第六节早就要求「一条 issue 一个层 + 一个类型」，但门禁此前不看，
+所以没打标签的 issue 也能合。标签名写错（`layer:3`、`type:bug`）算缺标签，报错里会列出 issue 实际带的标签。
+
+## 本地测门禁本身（不用平台令牌）
+
+```bash
+./scripts/protocol-gate-test.sh
+```
+
+它在临时目录里造一个 git 仓库和一个假 GitHub API（`GITHUB_API_URL` 指过去），覆盖上面 1–5 条的
+通过与失败情形：缺层、两个层、缺类型、两个类型、标签名写错、`hold`、source 不一致、全齐通过。
 
 ## 本地先跑一遍
 

@@ -272,7 +272,7 @@ DELETE /state?key=<k>          归档（进 .archive/，永不硬删）
    - **issue 与 PR 自动标注**：建 issue / PR 时服务端在正文首行写入 `> source: <app>` 并加 `source:<app>` 标签——以服务端按令牌反查的结果为准，客户端伪造的会被覆盖。PR 的标签在建成功后由代理补一次调用（GitHub 建 PR 的入参里没有 labels 字段）；
    - **提交信息 trailer 自动补**（issue #37）：登记过的令牌调 `/commit`、`/append` 时，服务端在提交信息末尾写 `Source-App` / `Issue`，请求体里的 `issue`（`37` 或 `#37`）决定 `Issue:` 行。agent 自己写的同名字段先被剥掉再补，冒充无效；
    - **分支保护**：默认 `main` 禁止经代理直接 push（403 + 可读原因），`PROTECTED_BRANCHES=main,release` 可配多个、`off` 关闭；拦截尝试会触发告警；
-   - **CI 协议门禁**（`scripts/protocol-gate.sh`，落地步骤见 `docs/ci/protocol-gate.md`）：PR 新增的每条提交必须有 `Source-App` 与 `Issue` trailer，且对应 issue 带 `source:<app>`（与 trailer 一致）、不带 `hold`；缺一条就红，报错逐条指出哪条提交破了哪条规则。不检查批准（issue #56）；
+   - **CI 协议门禁**（`scripts/protocol-gate.sh`，落地步骤见 `docs/ci/protocol-gate.md`）：PR 新增的每条提交必须有 `Source-App` 与 `Issue` trailer，且对应 issue 带 `source:<app>`（与 trailer 一致）、恰好一个 `layer-N`、恰好一个 `type:*`、不带 `hold`；缺一条就红，报错逐条指出哪条提交破了哪条规则。不检查批准（issue #56）；
    - **全程留痕**：审计日志每行带来源，push 告警带 `source_app`。
 
 ## 服务器运维接口 `/ops`（issue #31）
