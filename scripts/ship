@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""ship — finish a change: wait for green, merge, clean up, deploy, verify.
+
+    scripts/ship <pr-number> [project] [--host nj-1] [--timeout 300]
+
+What it does, in order, stopping at the first thing that is not right:
+
+  1. wait until every check run on the PR head is completed, and require all
+     of them to be successful — a red or unfinished check is never merged;
+  2. squash-merge the PR under its own title;
+  3. delete the head branch in the cloud and locally;
+  4. fast-forward the local main;
+  5. POST /ops/deploy for <project> (default agent-proxy) at ref main;
+  6. poll GET /health until its version equals the short sha of main.
+
+Step 6 exists because deploying the proxy itself always answers exit 255:
+restarting the service drops the caller's connection, so the deploy answer
+says nothing about the outcome. The version in /health is the only proof, and
+this command waits for it instead of leaving you to check by hand.
+
+It does not close issues or write the project file or the roadmap: those need
+sentences a human writes.
+
+Credentials and server come from $AGENT_PROXY_TOKEN / $AGENT_PROXY_BASE or
+the clone's git remote, exactly like scripts/ap.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+REPO_DEFAULT = "Lumjiel/agent-proxy"
+
+
+def sh(*args, check=True):
+    return subprocess.run(args, text=True, capture_output=True, check=check)
+
+
+def from_remote():
+    try:
+        url = sh("git", "remote", "get-url", "origin").stdout.strip()
+    except subprocess.CalledProcessError:
+        return None, None, None
+    m = re.match(r"https://([^@]+)@([^/]+)/git/([^/]+)/([^/]+)/([^/]+?)(?:\.git)?$", url)
+    if not m:
+        return None, None, None
+    return "https://" + m.group(2), m.group(1), m.group(4) + "/" + m.group(5)
+
+
+def creds():
+    base, token, repo = from_remote()
+    return (os.environ.get("AGENT_PROXY_BASE") or base,
+            os.environ.get("AGENT_PROXY_TOKEN") or token,
+            os.environ.get("AGENT_PROXY_REPO") or repo or REPO_DEFAULT)
+
+
+class Client:
+    def __init__(self, base, token, repo):
+        self.base, self.token, self.repo = base, token, repo
+
+    def _send(self, method, path, payload=None, timeout=700):
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        req.add_header("Authorization", "Bearer " + self.token)
+        req.add_header("X-Agent-Proxy-Api", "2")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            try:
+                return e.code, json.loads(raw or "{}")
+            except ValueError:
+                return e.code, {"error": raw[:400]}
+
+    def get(self, path):
+        return self._send("GET", path)
+
+    def proxy(self, method, path, body=None):
+        return self._send("POST", "/proxy", {
+            "platform": "github", "method": method, "path": path, "body": body,
+        })
+
+    def deploy(self, host, project, ref):
+        return self._send("POST", "/ops/deploy", {"host": host, "project": project, "ref": ref})
+
+
+def die(msg):
+    print("ship: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def wait_for_checks(c, sha, timeout):
+    """Returns when every check run finished; dies if any is not successful."""
+    deadline = time.time() + timeout
+    while True:
+        status, out = c.proxy("GET", "/repos/%s/commits/%s/check-runs" % (c.repo, sha))
+        runs = out.get("check_runs", []) if status == 200 else []
+        if runs and all(r["status"] == "completed" for r in runs):
+            bad = [r for r in runs if r["conclusion"] != "success"]
+            if bad:
+                die("checks are not green: " + ", ".join(
+                    "%s=%s" % (r["name"], r["conclusion"]) for r in bad))
+            print("checks green: " + ", ".join(r["name"] for r in runs))
+            return
+        if time.time() > deadline:
+            die("checks did not finish within %ds: %s" % (
+                timeout, ", ".join("%s=%s" % (r["name"], r["status"]) for r in runs) or "none reported"))
+        time.sleep(10)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("pr", type=int)
+    p.add_argument("project", nargs="?", default="agent-proxy")
+    p.add_argument("--host", default="nj-1")
+    p.add_argument("--timeout", type=int, default=300, help="seconds to wait for checks and for /health")
+    args = p.parse_args(argv)
+
+    base, token, repo = creds()
+    if not base or not token:
+        die("no server or token: set AGENT_PROXY_BASE and AGENT_PROXY_TOKEN, "
+            "or run inside a clone whose origin points at the broker")
+    c = Client(base, token, repo)
+
+    status, pr = c.proxy("GET", "/repos/%s/pulls/%d" % (repo, args.pr))
+    if status != 200:
+        die("cannot read PR #%d: %s" % (args.pr, pr.get("error") or pr))
+    if pr.get("merged"):
+        die("PR #%d is already merged" % args.pr)
+    head = pr["head"]["ref"]
+    title = pr["title"]
+    wait_for_checks(c, pr["head"]["sha"], args.timeout)
+
+    status, out = c.proxy("PUT", "/repos/%s/pulls/%d/merge" % (repo, args.pr),
+                          {"merge_method": "squash", "commit_title": title})
+    if status != 200 or not out.get("merged"):
+        die("merge refused: %s" % (out.get("message") or out))
+    sha = out["sha"]
+    print("merged #%d as %s" % (args.pr, sha[:7]))
+
+    c.proxy("DELETE", "/repos/%s/git/refs/heads/%s" % (repo, head))
+    sh("git", "fetch", "-q", "origin", check=False)
+    sh("git", "checkout", "-q", "main", check=False)
+    sh("git", "merge", "-q", "--ff-only", "origin/main", check=False)
+    sh("git", "branch", "-D", head, check=False)
+    print("branch %s removed, local main at %s" % (head, sh("git", "rev-parse", "--short", "HEAD").stdout.strip()))
+
+    status, out = c.deploy(args.host, args.project, "main")
+    if status != 200:
+        die("deploy was refused: %s" % (out.get("error") or out))
+    print("deploy answer: exit_code=%s %s" % (out.get("exit_code"), (out.get("note") or "")[:90]))
+
+    want = sh("git", "rev-parse", "--short", "HEAD").stdout.strip()
+    deadline = time.time() + args.timeout
+    while True:
+        status, health = c.get("/health")
+        if status == 200 and health.get("version") == want:
+            print("shipped: %s is live (version %s)" % (want, want))
+            return 0
+        if time.time() > deadline:
+            die("the deploy's outcome is unknown: /health reports version %s, main is %s. "
+                "Read /var/log/agent-ops.log on %s before doing anything."
+                % (health.get("version"), want, args.host))
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

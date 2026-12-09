@@ -29,3 +29,7 @@ ops_tokens*.txt
 token_sources.txt
 # /state 的本地落盘目录（永远不入仓）
 state/
+
+# python 缓存
+__pycache__/
+*.pyc

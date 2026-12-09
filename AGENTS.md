@@ -46,6 +46,7 @@ go test -count=1 -race ./...   # 必须全绿
 
 - 提交信息末尾的 `Source-App:` 用 `GET /about` 里 `you.app` 的值（写旧名字会让门禁变红）。
 - 调代理用 `scripts/ap`（`get` / `call` / `proxy`），**不要为一次调用现写脚本**；`scripts/ap --help` 自解释。
+- 收尾用 `scripts/ship <pr 号>`：等检查全绿 → 合并 → 删分支 → 同步 main → 部署 → 等 `/health` 版本对上；`scripts/ship --help` 自解释。
 - **新增端点必须同时更新 `/about` 的 `endpoints` 列表**（`next/handlers_about.go`）——那是 Agent 认识这个服务的唯一入口，漏了就等于没上线。
 - 事件是尽力而为：写不进事件日志，绝不能让被描述的那次调用失败。
 - 审计日志只记 scope、key、长度、指纹，**永不记值**。
