@@ -3,8 +3,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -42,6 +45,13 @@ func TestClientScriptsArePublicAndEmbedded(t *testing.T) {
 		}
 		if string(raw) != tc.body {
 			t.Errorf("%s body differs from embedded source", path)
+		}
+		if cl := resp.Header.Get("Content-Length"); cl != strconv.Itoa(len(raw)) {
+			t.Errorf("%s Content-Length = %q, want %d", path, cl, len(raw))
+		}
+		sum := sha256.Sum256(raw)
+		if sha := resp.Header.Get("X-Content-SHA256"); sha != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s X-Content-SHA256 = %q, want %q", path, sha, hex.EncodeToString(sum[:]))
 		}
 		if !strings.HasPrefix(string(raw), tc.want) {
 			t.Errorf("%s has no shebang %q", path, tc.want)

@@ -22,8 +22,28 @@ ap_bin="${bin_dir}/ap"
 mkdir -p "$bin_dir" "$cfg_dir"
 
 fetch() { # url dest mode
-  curl -fsSL "$1" -o "$2"
-  chmod "$3" "$2"
+  tmp="$(mktemp)"
+  hdr="$(mktemp)"
+  if ! curl -fsSL "$1" -D "$hdr" -o "$tmp"; then
+    rm -f "$tmp" "$hdr"
+    echo "install: cannot download $1" >&2
+    exit 1
+  fi
+  want_len="$(awk -F': ' 'tolower($1)=="content-length" {gsub(/\r/,"",$2); print $2}' "$hdr" | tail -1)"
+  want_sha="$(awk -F': ' 'tolower($1)=="x-content-sha256" {gsub(/\r/,"",$2); print $2}' "$hdr" | tail -1)"
+  got_len="$(wc -c < "$tmp" | tr -d ' ')"
+  got_sha="$(sha256sum "$tmp" | cut -d' ' -f1)"
+  bad=0
+  [ -n "$want_len" ] && [ "$got_len" != "$want_len" ] && bad=1
+  [ -n "$want_sha" ] && [ "$got_sha" != "$want_sha" ] && bad=1
+  if [ "$bad" = 1 ]; then
+    rm -f "$tmp" "$hdr"
+    echo "install: $1 truncated or checksum mismatch (len $got_len/$want_len, sha $got_sha/$want_sha); refusing to install" >&2
+    exit 1
+  fi
+  chmod "$3" "$tmp"
+  mv "$tmp" "$2"
+  rm -f "$hdr"
 }
 
 fetch "$base/client/ap" "$ap_bin" 0755

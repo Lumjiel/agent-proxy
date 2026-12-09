@@ -28,8 +28,18 @@ Covers the layer-0 acceptance checks that do not need a live broker:
   (p) the helper source lives in the sibling scripts/git-credential file
   (q) standalone install with an unreachable base exits non-zero with a
       one-line redacted hint, no traceback, and no token printed
+  (r) doctor: unreachable base exits 1 with a human verdict, no traceback,
+      no token; --json yields six checks plus verdict and exit code
+  (s) helper refuses non-https; host match is case-insensitive; evil
+      suffix / port / leading space stay silent
+  (t) erase tombstone blocks a later get; the ticket file survives; store
+      clears the tombstone and the next get serves again
+  (u) install rejects a truncated / checksum-mismatched download and leaves
+      no half script behind
 """
 import hashlib
+import http.server
+import json
 import importlib.machinery
 import importlib.util
 import os
@@ -38,6 +48,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 AP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ap")
 FAKE_TOKEN = "fake-token-abc"
@@ -220,6 +231,12 @@ def main():
         check("helper %s exits 0" % action, r.returncode == 0, r.stderr)
         check("helper %s prints no token" % action,
               FAKE_TOKEN not in r.stdout + r.stderr)
+    # the erase above leaves a tombstone; clear it so the standalone helper
+    # check below is not blocked by its own erase.
+    try:
+        os.remove(os.path.join(cred_dir, "erased"))
+    except OSError:
+        pass
 
     # (i) standalone helper works outside any clone (the decoupling proof)
     r = subprocess.run([helper_script, "get"], cwd="/tmp", env=env, text=True,
@@ -363,6 +380,110 @@ def main():
     check("(q) hint points at AGENT_PROXY_BASE",
           "AGENT_PROXY_BASE" in combined, combined)
     check("(q) no token printed", FAKE_TOKEN not in combined, combined)
+
+    # (r) doctor: unreachable base → exit 1, human verdict, no traceback/token
+    r = run(["doctor"], repo, env)
+    combined = r.stdout + r.stderr
+    check("(r) doctor unreachable exits 1", r.returncode == 1, combined)
+    check("(r) doctor no traceback", "Traceback" not in combined, combined)
+    check("(r) doctor verdict says 推不了", "推不了" in combined, combined)
+    check("(r) doctor no token", FAKE_TOKEN not in combined, combined)
+
+    rj = run(["doctor", "--json"], repo, env)
+    try:
+        doc = json.loads(rj.stdout)
+        check("(r) doctor --json parses", True)
+        check("(r) doctor --json has six checks",
+              len(doc.get("checks", [])) == 6, rj.stdout)
+        check("(r) doctor --json has verdict", bool(doc.get("verdict")), rj.stdout)
+        check("(r) doctor --json exit code", doc.get("exit") == 1, rj.stdout)
+    except ValueError:
+        check("(r) doctor --json parses", False, rj.stdout)
+
+    # Fresh isolated setup for the helper-serving checks below: the main cred
+    # file was removed by the (g) case above, so these need their own ticket.
+    home8 = os.path.join(root, "home8")
+    repo8 = os.path.join(root, "repo8")
+    os.makedirs(home8)
+    os.makedirs(repo8)
+    env8 = clean_env(home8)
+    subprocess.run(["git", "init", "-q", repo8], check=True)
+    subprocess.run(["git", "remote", "add", "origin", FAKE_URL],
+                   cwd=repo8, check=True)
+    r8 = run(["setup"], repo8, env8)
+    check("(s) fresh setup exits 0", r8.returncode == 0, r8.stderr + r8.stdout)
+    helper8 = os.path.join(home8, ".config", "agent-proxy", "git-credential")
+
+    # (s) non-https protocol: zero stdout, stderr refusal, exit 1
+    r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
+                       input="protocol=http\nhost=example.invalid\n\n",
+                       capture_output=True)
+    check("(s) http protocol exits 1", r.returncode == 1, r.stderr)
+    check("(s) http protocol stdout empty", r.stdout == "", repr(r.stdout))
+    check("(s) http protocol names plaintext", "plaintext" in r.stderr, r.stderr)
+
+    # case-insensitive match serves; evil suffix / port / leading space stay silent
+    r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
+                       input="protocol=https\nhost=EXAMPLE.INVALID\n\n",
+                       capture_output=True)
+    check("(s) uppercase host serves", "password=" + FAKE_TOKEN in r.stdout, r.stdout)
+    for bad in ["example.invalid.evil.com", "example.invalid:443", " example.invalid"]:
+        r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
+                           input="protocol=https\nhost=%s\n\n" % bad,
+                           capture_output=True)
+        check("(s) host %r stays silent" % bad,
+              r.stdout == "" and r.stderr == "", repr((r.stdout, r.stderr)))
+
+    # (t) erase tombstone blocks a later get; ticket file survives; store clears it
+    subprocess.run([helper8, "erase"], cwd="/tmp", env=env8, text=True,
+                   input="protocol=https\nhost=example.invalid\n\n",
+                   capture_output=True)
+    r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
+                       input="protocol=https\nhost=example.invalid\n\n",
+                       capture_output=True)
+    check("(t) blocked after erase", "password=" not in r.stdout, r.stdout)
+    cred8 = os.path.join(home8, ".config", "agent-proxy", "credentials")
+    check("(t) ticket file still present", os.path.isfile(cred8))
+    subprocess.run([helper8, "store"], cwd="/tmp", env=env8, text=True,
+                   input="protocol=https\nhost=example.invalid\n\n",
+                   capture_output=True)
+    r = subprocess.run([helper8, "get"], cwd="/tmp", env=env8, text=True,
+                       input="protocol=https\nhost=example.invalid\n\n",
+                       capture_output=True)
+    check("(t) store clears tombstone, serves again",
+          "password=" + FAKE_TOKEN in r.stdout, r.stdout)
+
+    # (u) install rejects a truncated / checksum-mismatched download, no half script
+    class _Stub(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"#!/bin/sh\necho truncated\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-SHA256", "deadbeef")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Stub)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        home7 = os.path.join(root, "home7")
+        os.makedirs(home7)
+        env7 = clean_env(home7)
+        env7["AGENT_PROXY_BASE"] = "http://127.0.0.1:%d" % srv.server_port
+        inst = os.path.join(repo_ap_dir, "install")
+        pr = subprocess.run(["sh", inst], env=env7, text=True, capture_output=True)
+        combined = pr.stdout + pr.stderr
+        check("(u) truncated install refuses", pr.returncode != 0, combined)
+        check("(u) install names mismatch", "mismatch" in combined, combined)
+        check("(u) no half ap installed",
+              not os.path.isfile(os.path.join(home7, ".local", "bin", "ap")))
+        check("(u) no half helper installed",
+              not os.path.isfile(os.path.join(home7, ".config", "agent-proxy", "git-credential")))
+    finally:
+        srv.shutdown()
 
     real_after = sha256_file(REAL_CRED)
     check("real shared credentials file unchanged", real_before == real_after,
