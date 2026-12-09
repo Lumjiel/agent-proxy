@@ -7,6 +7,27 @@ import (
 	"strings"
 )
 
+// defaultPlatform is the one platform the read endpoints fall back to when the
+// caller omits `platform`. It used to differ per endpoint — /read and /commit
+// said gitee, /batch-read said github — so the same call with the same missing
+// field landed on different services depending on which door you walked
+// through, and a wrong guess answered a bare "file not found" that named
+// neither the platform nor the way out (issue #99).
+//
+// Reads may guess: a wrong guess costs one 404, and the answer now says which
+// platform it tried. Writes may not: the same repository name can exist on
+// both platforms, so guessing there writes to the wrong service. /commit and
+// /append therefore refuse an empty platform outright.
+const defaultPlatform = "github"
+
+// otherPlatform names the one that was not used, for the hint on an error.
+func otherPlatform(platform string) string {
+	if platform == "github" {
+		return "gitee"
+	}
+	return "github"
+}
+
 // handleRead fetches a single file from GitHub/Gitee and returns its content
 // as plain text. LLMs are unreliable at decoding base64, so the proxy decodes
 // the Contents API payload server-side. All parameters are query-string based
@@ -25,7 +46,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	platform := q.Get("platform")
 	defaultedPlatform := platform == ""
 	if platform == "" {
-		platform = "gitee"
+		platform = defaultPlatform
 	}
 	owner := q.Get("owner")
 	repo := q.Get("repo")
@@ -42,7 +63,8 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		msg := err.Error()
 		if defaultedPlatform {
-			msg += " (platform defaults to gitee — pass platform=github for GitHub)"
+			msg += fmt.Sprintf(" (platform defaults to %s — pass platform=%s for the other service)",
+				platform, otherPlatform(platform))
 		}
 		writeErrID(w, rid, http.StatusBadRequest, msg)
 		return
@@ -60,9 +82,15 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	if ferr != nil {
 		if status == http.StatusNotFound {
 			w.Header().Set("X-Request-Id", rid)
-			writeJSON(w, http.StatusNotFound, map[string]string{
-				"error": "file not found", "path": filePath, "request_id": rid,
-			})
+			body := map[string]string{
+				"error": "file not found", "path": filePath, "platform": platform,
+				"request_id": rid,
+			}
+			if defaultedPlatform {
+				body["hint"] = fmt.Sprintf("looked on %s because platform was omitted; pass platform=%s if this repository lives there",
+					platform, otherPlatform(platform))
+			}
+			writeJSON(w, http.StatusNotFound, body)
 			return
 		}
 		writeErrID(w, rid, status, ferr.Error())
@@ -70,11 +98,12 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"path":    filePath,
-		"sha":     sha,
-		"size":    size,
-		"branch":  branch,
-		"content": plain,
+		"path":     filePath,
+		"platform": platform,
+		"sha":      sha,
+		"size":     size,
+		"branch":   branch,
+		"content":  plain,
 	})
 }
 
@@ -109,7 +138,10 @@ func (s *server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Platform == "" {
-		req.Platform = "gitee"
+		writeErrID(w, rid, http.StatusBadRequest,
+			"platform is required (github or gitee): a write is never guessed onto a platform, "+
+				"because the same repository name can exist on both")
+		return
 	}
 	if req.Branch == "" {
 		req.Branch = "main"
@@ -164,7 +196,9 @@ func (s *server) handleAppend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Platform == "" {
-		req.Platform = "github"
+		writeErrID(w, rid, http.StatusBadRequest,
+			"platform is required (github or gitee): a write is never guessed onto a platform")
+		return
 	}
 	if req.Branch == "" {
 		req.Branch = "main"

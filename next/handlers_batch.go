@@ -38,7 +38,7 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Platform == "" {
-		req.Platform = "github"
+		req.Platform = defaultPlatform
 	}
 	if req.Ref == "" {
 		req.Ref = "main"
@@ -105,6 +105,7 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 	elapsed := time.Since(start).Milliseconds()
 	out := map[string]interface{}{
 		"ref":        req.Ref,
+		"platform":   req.Platform,
 		"count":      len(results),
 		"failed":     failed,
 		"partial":    failed > 0 && failed < len(results),
