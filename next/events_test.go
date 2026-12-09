@@ -10,7 +10,7 @@ import (
 
 // logKey is where the server records events for a repository this month.
 func logKey(owner, repo string) string {
-	return "project/" + owner + "/" + repo + "/log-" + time.Now().UTC().Format("2006-01")
+	return "project/" + owner + "/" + repo + "/log-" + time.Now().UTC().Format("200601")
 }
 
 // readLog returns the entries the server appended to a monthly log.
@@ -140,8 +140,8 @@ func TestLogRotatesByMonthAndKeepsTheOldMonth(t *testing.T) {
 	s.appendEvent("o", "r", event{TS: "2026-01-15T10:00:00Z", App: "app-a", Kind: evBranchPushed, Ref: "refs/heads/a"})
 	s.appendEvent("o", "r", event{TS: "2026-02-02T10:00:00Z", App: "app-a", Kind: evBranchPushed, Ref: "refs/heads/b"})
 
-	jan := readLog(t, s, "project/o/r/log-2026-01")
-	feb := readLog(t, s, "project/o/r/log-2026-02")
+	jan := readLog(t, s, "project/o/r/log-202601")
+	feb := readLog(t, s, "project/o/r/log-202602")
 	if len(jan) != 1 || jan[0].Ref != "refs/heads/a" {
 		t.Errorf("january log = %v", jan)
 	}
@@ -184,7 +184,7 @@ func TestRecordingAnEventNeverPanicsOnABadOwner(t *testing.T) {
 	s.appendEvent("", "r", event{App: "app-a", Kind: evBranchPushed})
 	s.observeStateWrite("app-a", stateSharedScope, "project/only-owner")
 	s.observeStateWrite("app-a", "app:app-a", "project/o/r")
-	if _, found, _ := s.state.read(stateSharedScope, "project/o/r/log-"+time.Now().UTC().Format("2006-01")); found {
+	if _, found, _ := s.state.read(stateSharedScope, "project/o/r/log-"+time.Now().UTC().Format("200601")); found {
 		t.Error("an event was recorded for a path that names no repository")
 	}
 }

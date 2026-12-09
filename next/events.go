@@ -50,6 +50,17 @@ func repoFromPath(path string) (owner, repo string, ok bool) {
 	return m[1], m[2], true
 }
 
+// monthOf turns an RFC3339 timestamp into the YYYYMM part of the log key.
+func monthOf(ts string) string {
+	if len(ts) >= 7 && ts[4] == '-' {
+		return ts[:4] + ts[5:7]
+	}
+	if len(ts) >= 6 {
+		return ts[:6]
+	}
+	return ""
+}
+
 // appendEvent adds one entry to a repository's monthly log. It never returns
 // an error: the audit log already records the call, and losing an event must
 // not break the operation that caused it.
@@ -60,7 +71,11 @@ func (s *server) appendEvent(owner, repo string, ev event) {
 	if ev.TS == "" {
 		ev.TS = time.Now().UTC().Format(time.RFC3339)
 	}
-	key := fmt.Sprintf("project/%s/%s/log-%s", owner, repo, ev.TS[:7])
+	month := monthOf(ev.TS)
+	if month == "" {
+		return
+	}
+	key := fmt.Sprintf("project/%s/%s/log-%s", owner, repo, month)
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return
