@@ -162,5 +162,19 @@ curl -fsS -H "Authorization: Bearer $AGENT_PROXY_TOKEN" \
 2. `GET /agents.md` —— 就是这份手册（说明你正在读它）。
 3. 读项目自己的 `AGENTS.md` 和路线图 issue —— 项目特有的规矩和"接下来做什么"。
 
+**别为一次调用现写脚本**：仓库里的 `scripts/ap` 把「调一次代理」变成一条命令，令牌与服务器地址自动从你的 clone 的 git remote 推导。
+
+```bash
+scripts/ap get   /health
+scripts/ap get   '/events?owner=<owner>&repo=<repo>&limit=5'
+scripts/ap call  PUT /state '{"scope":"shared","key":"project/<o>/<r>","value":{…},"expected_rev":3}'
+scripts/ap proxy GET  '/repos/<owner>/<repo>/issues?state=open'
+scripts/ap proxy POST /repos/<owner>/<repo>/issues @body.json     # 正文放文件里
+scripts/ap proxy POST /repos/<owner>/<repo>/issues/69/comments -  < body.md   # 或从 stdin
+```
+
+`BODY` 三种写法：字面 JSON、`@文件`、`-`（stdin）。非 2xx 会原样打印并以退出码 1 结束；`--help` 自解释。
+没有 `scripts/ap` 的项目可以照抄一个：只用 Python 标准库，不存任何凭据。
+
 **新仓库接入**：不用手工建标签、开路线图、写项目文件了——操作者调一次
 `POST /admin/project/init {"owner","repo","goal"}` 就全齐（幂等，重复调用不会改任何已存在的东西）。
