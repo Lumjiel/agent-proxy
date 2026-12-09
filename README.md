@@ -95,7 +95,7 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 
 ## 代码结构
 
-零第三方依赖，按职责分文件（同 `package main`）：
+零第三方依赖，按职责分文件（同 `package main`）。下面是**上一代**的分工，已归档到 `archive/old-generation` 分支（#85），只留作回滚参照；现行代码在 `next/`，见下一节。
 
 | 文件 | 职责 |
 |---|---|
@@ -116,7 +116,7 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 
 测试文件覆盖：认证各种形式、只读令牌限制、git 端到端（真 git 对假源站）、协议溯源盖章、`/state` 乐观锁与归档、`/ops/exec` 角色与 argv 校验、安全审查（shallow push fail-closed 等）。
 
-**`next/` 包（线上现行的二进制）**：与根目录旧代码并存于仓库，但**线上跑的是 `next`**（`go build ./next`）。新架构 = 七层：`registry.go`（一 APP 一 Token 登记表）、`hosts.go`（机器/角色表）、`ops.go`（`/ops/exec`）、`state.go` / `handlers_recall.go` / `handlers_claim.go`（记忆与协作）、`stamp.go`（盖章）、`events.go`（客观事件流）、`compat.go`（旧第 1 层移植的桥接层：capability 桥接、审计映射、ghost session）、`main.go`（双监听接线 + socket activation）。根目录旧代码保留仅作回滚参照，不再构建部署。
+**`next/` 包（线上现行的二进制，也是仓库里唯一的 Go 代码）**：上一代代码已归档到 `archive/old-generation` 分支（#85），不再构建部署。新架构 = 七层：`registry.go`（一 APP 一 Token 登记表）、`hosts.go`（机器/角色表）、`ops.go`（`/ops/exec`）、`state.go` / `handlers_recall.go` / `handlers_claim.go`（记忆与协作）、`stamp.go`（盖章）、`events.go`（客观事件流）、`compat.go`（旧第 1 层移植的桥接层：capability 桥接、审计映射、ghost session）、`main.go`（双监听接线 + socket activation）。旧代码只在归档分支上，不再构建部署。
 
 ## 快速开始
 
@@ -125,7 +125,7 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 ```bash
 ./build.sh        # 服务器用的 agent-proxy-linux + 本机可执行文件，版本号写进二进制
 # 或者只要一个
-go build -trimpath -ldflags "-X main.version=$(git describe --tags --always --dirty)" -o agent-proxy .
+go build -trimpath -ldflags "-X main.version=$(git describe --tags --always --dirty)" -o agent-proxy ./next
 ```
 
 版本号可以在运行中的服务上直接查：`GET /health` 的 `version` 字段，或任意响应的 `X-Agent-Proxy-Version` 头。
