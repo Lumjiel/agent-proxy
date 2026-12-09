@@ -53,7 +53,7 @@ mv "$ap_tmp" "$ap_bin"
 # broker-host substitution); a leftover placeholder means we cannot derive a
 # real host, so refuse to install rather than ship a helper that never matches.
 helper_tmp="$(fetch_validated "$base/client/git-credential")"
-if ! "$ap_bin" render-helper < "$helper_tmp" > "$helper_tmp.rendered"; then
+if ! AGENT_PROXY_BASE="$base" "$ap_bin" render-helper < "$helper_tmp" > "$helper_tmp.rendered"; then
   rm -f "$helper_tmp" "$helper_tmp.rendered"
   echo "install: cannot render the credential helper; check AGENT_PROXY_BASE" >&2
   exit 1
