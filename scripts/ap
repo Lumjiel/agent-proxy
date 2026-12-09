@@ -390,6 +390,20 @@ def _tombstone_blocked(fp, host_lower):
     return False
 
 
+def cmd_render_helper():
+    """Render the helper source from stdin: fill the broker-host placeholder.
+
+    Single source for the placeholder substitution; `ap setup` and the
+    installer both go through render_helper_script, nothing hand-repeats it.
+    """
+    base, _, _ = credentials()
+    host = urllib.parse.urlparse(base).hostname if base else ""
+    if not host:
+        sys.exit("ap render-helper: cannot derive the broker host; "
+                 "set AGENT_PROXY_BASE")
+    sys.stdout.write(render_helper_script(sys.stdin.read(), host))
+
+
 def cmd_git_credential(action):
     """Implement the git credential helper: get / store / erase.
 
@@ -467,9 +481,36 @@ def _probe_helper(entry, probe_host):
     return "password=" in p.stdout
 
 
-def _doctor_finish(checks, verdict, code, as_json, verbose):
+def _classify_rehearsal(text):
+    """Bucket a failed `git ls-remote` by what git's stderr says."""
+    t = (text or "").lower()
+    if "authentication failed" in t or "401" in t or "unauthorized" in t:
+        return "rejected"
+    if "could not read username" in t or "could not read password" in t:
+        return "no_credential"
+    network_markers = ("could not resolve host", "connection timed out",
+                       "timed out", "ssl", "tls", "failed to connect",
+                       "couldn't connect", "network is unreachable",
+                       "name or service not known", "connection refused")
+    if any(m in t for m in network_markers):
+        return "network"
+    return "other"
+
+
+REHEARSAL_VERDICT = {
+    "rejected": ("服务器拒绝了这张票（401）",
+                 "推不了，原因是票被服务器拒绝，换一张有效票"),
+    "no_credential": ("取不到票，git 无法认证",
+                      "推不了，原因是没有可用凭据"),
+    "network": ("连不上服务器", "推不了，原因是网络或地址"),
+    "other": ("ls-remote 失败", "推不了，原因见 rehearsal 条目"),
+}
+
+
+def _doctor_finish(checks, verdict, code, as_json, verbose, rehearsal_failure=None):
     if as_json:
-        print(json.dumps({"checks": checks, "verdict": verdict, "exit": code},
+        print(json.dumps({"checks": checks, "verdict": verdict, "exit": code,
+                          "rehearsal_failure": rehearsal_failure},
                          ensure_ascii=False, indent=2))
         return code
     for c in checks:
@@ -484,8 +525,9 @@ def cmd_doctor(verbose=False, as_json=False):
     """Diagnose why a push fails: ticket, server, helper, host, rehearsal, protocol."""
     checks = []
 
-    def add(cid, status, summary, detail=""):
-        checks.append({"id": cid, "status": status, "summary": summary, "detail": detail})
+    def add(cid, status, summary, detail="", verdict=""):
+        checks.append({"id": cid, "status": status, "summary": summary,
+                       "detail": detail, "verdict": verdict})
 
     try:
         origin = git("remote", "get-url", "origin").stdout.strip()
@@ -579,14 +621,17 @@ def cmd_doctor(verbose=False, as_json=False):
         add("host", "✅", "origin 与票绑定的 host 一致")
 
     # 5. read-only rehearsal: ls-remote must not write to the remote
+    rehearsal_failure = None
     pr = subprocess.run(["git", "ls-remote", "origin"], text=True,
                         capture_output=True, timeout=30)
     if pr.returncode == 0:
         add("rehearsal", "✅", "ls-remote 只读预演成功")
     else:
-        lines = (pr.stderr or pr.stdout).strip().splitlines()
-        reason = lines[-1].strip()[:160] if lines else ""
-        add("rehearsal", "❌", "ls-remote 失败", reason)
+        text = (pr.stderr or pr.stdout or "").strip()
+        rehearsal_failure = _classify_rehearsal(text)
+        summary, verdict_phrase = REHEARSAL_VERDICT[rehearsal_failure]
+        reason = text.splitlines()[-1].strip()[:160] if text else ""
+        add("rehearsal", "❌", summary, reason, verdict_phrase)
 
     # 6. remote protocol: http would expose the ticket in plaintext
     scheme = urllib.parse.urlparse(origin).scheme
@@ -598,7 +643,8 @@ def cmd_doctor(verbose=False, as_json=False):
     bad = [c for c in checks if c["status"] == "❌"]
     warn = [c for c in checks if c["status"] == "⚠️"]
     if bad:
-        verdict = "推不了：%s。修法见对应条目。" % "；".join(c["summary"] for c in bad)
+        phrases = [c.get("verdict") or c["summary"] for c in bad]
+        verdict = "推不了：%s。修法见对应条目。" % "；".join(phrases)
         code = 1
     elif warn:
         verdict = "能推，但有警告：%s。" % "；".join(c["summary"] for c in warn)
@@ -606,7 +652,8 @@ def cmd_doctor(verbose=False, as_json=False):
     else:
         verdict = "能推。"
         code = 0
-    return _doctor_finish(checks, verdict, code, as_json, verbose)
+    return _doctor_finish(checks, verdict, code, as_json, verbose,
+                          rehearsal_failure)
 
 
 def main(argv=None):
@@ -638,9 +685,16 @@ def main(argv=None):
                          help="keep the helper in this clone's local config instead of the global config")
     gc = sub.add_parser("git-credential", help="git credential helper; not usually run by hand")
     gc.add_argument("action", choices=["get", "store", "erase"])
-    doctor = sub.add_parser("doctor", help="diagnose why a push fails; one line per check, verdict at the end")
+    doctor = sub.add_parser(
+        "doctor",
+        help="diagnose why a push fails",
+        description="诊断一条 git 推送为什么推不上去：票文件、服务器、helper 抢占、"
+                    "主机名、ls-remote 只读预演、远端协议。退出码：0=全绿（可含警告），"
+                    "1=存在会坏的项，2=环境不全（非 git 仓库或无 origin）。")
     doctor.add_argument("--verbose", action="store_true", help="print per-check details")
     doctor.add_argument("--json", action="store_true", help="print a structured JSON result")
+    rh = sub.add_parser("render-helper", help=argparse.SUPPRESS)
+    rh.add_argument("source", nargs="?")
 
     args = p.parse_args(argv)
     base, token, app = credentials()
@@ -651,6 +705,8 @@ def main(argv=None):
         return cmd_git_credential(args.action)
     if args.verb == "doctor":
         return cmd_doctor(verbose=args.verbose, as_json=args.json)
+    if args.verb == "render-helper":
+        return cmd_render_helper()
     if args.verb == "get":
         return send(base, token, "GET", args.path, None, args.indent)
     if args.verb == "call":
