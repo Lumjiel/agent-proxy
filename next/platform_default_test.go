@@ -181,3 +181,46 @@ func TestBatchReadUsesSameDefault(t *testing.T) {
 		t.Fatalf("batch answer must name the platform, got %v", body["platform"])
 	}
 }
+
+// 6. batch-read can now hand back the real sha (issue #101). The raw media
+// type GitHub serves for a plain read carries the bytes but no sha, so the
+// only honest way to answer is to ask for the JSON envelope — and only when
+// the caller asked for a sha, because it costs about a third more bytes.
+func TestBatchReadIncludeSHA(t *testing.T) {
+	ts, _, _ := platformServer(t)
+	st, body := call(t, ts, "POST", "/batch-read", wireToken, map[string]interface{}{
+		"owner": "o", "repo": "r", "paths": []string{"hello.md"}, "include_sha": true,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("status %d: %v", st, body)
+	}
+	results, _ := body["results"].([]interface{})
+	if len(results) != 1 {
+		t.Fatalf("want one result, got %v", body["results"])
+	}
+	item, _ := results[0].(map[string]interface{})
+	if item["sha"] != "deadbeef" {
+		t.Fatalf("include_sha must return the real sha, got %v", item["sha"])
+	}
+}
+
+// 7. Without the flag the behaviour stays as before: content only, no sha.
+// This is the contract the old callers rely on, and it must not grow a field
+// that changes the byte cost of every batch read.
+func TestBatchReadWithoutSHAStaysRaw(t *testing.T) {
+	ts, _, _ := platformServer(t)
+	st, body := call(t, ts, "POST", "/batch-read", wireToken, map[string]interface{}{
+		"owner": "o", "repo": "r", "paths": []string{"hello.md"}, "include_content": true,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("status %d: %v", st, body)
+	}
+	results, _ := body["results"].([]interface{})
+	item, _ := results[0].(map[string]interface{})
+	if _, has := item["sha"]; has {
+		t.Fatalf("sha must stay absent unless asked for, got %v", item["sha"])
+	}
+	if item["content"] != "hello\n" {
+		t.Fatalf("content must still arrive in raw mode, got %q", item["content"])
+	}
+}
