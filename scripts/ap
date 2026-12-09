@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""ap — one command per call to the agent-proxy broker.
+
+    ap get   /health
+    ap get   '/events?owner=Lumjiel&repo=agent-proxy&limit=5'
+    ap call  PUT /state '{"scope":"shared","key":"project/o/r","value":{...},"expected_rev":3}'
+    ap proxy GET  '/repos/Lumjiel/agent-proxy/issues?state=open'
+    ap proxy POST /repos/Lumjiel/agent-proxy/issues @body.json
+    ap proxy POST /repos/Lumjiel/agent-proxy/issues/69/comments -   < body.md
+
+BODY is literal JSON, @file, or - for stdin, so a long issue body never has
+to be squeezed into a shell argument.
+
+Where the token and the server come from, in order:
+    $AGENT_PROXY_TOKEN      the token (never printed)
+    $AGENT_PROXY_BASE       the server, e.g. https://ap.lumjiel.top
+    git remote origin       both are read from it when the environment is
+                            unset, so a clone that can push can also call
+
+Only the Python standard library is used. A non-2xx answer is printed as it
+came back and exits 1, so a script can branch on it.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+TIMEOUT = 700  # seconds; a deploy through /ops/deploy is the slowest call
+
+
+def from_remote():
+    """(base, token) taken from the origin URL of the current checkout."""
+    try:
+        url = subprocess.check_output(
+            ["git", "remote", "get-url", "origin"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None, None
+    m = re.match(r"https://([^@]+)@([^/]+)/", url)
+    if not m:
+        return None, None
+    return "https://" + m.group(2), m.group(1)
+
+
+def credentials():
+    base, token = from_remote()
+    return os.environ.get("AGENT_PROXY_BASE") or base, os.environ.get("AGENT_PROXY_TOKEN") or token
+
+
+def read_body(arg):
+    if arg is None:
+        return None
+    if arg == "-":
+        return json.loads(sys.stdin.read())
+    if arg.startswith("@"):
+        with open(arg[1:], encoding="utf-8") as f:
+            return json.load(f)
+    return json.loads(arg)
+
+
+def send(base, token, method, path, payload, indent):
+    if not base or not token:
+        sys.exit("no server or token: set AGENT_PROXY_BASE and AGENT_PROXY_TOKEN, "
+                 "or run inside a clone whose origin points at the broker")
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + token)
+    req.add_header("X-Agent-Proxy-Api", "2")
+    if data:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            raw, status = resp.read().decode(), resp.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read().decode(), e.code
+    try:
+        raw = json.dumps(json.loads(raw), ensure_ascii=False, indent=2 if indent else None)
+    except ValueError:
+        pass  # not JSON (a hook script, a plain body): print it as it came
+    print(raw)
+    return 0 if 200 <= status < 300 else 1
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="ap",
+        description=__doc__.split("\n\n")[0],
+        epilog="BODY is literal JSON, @file, or - for stdin.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("-i", "--indent", action="store_true", help="indent the JSON answer")
+    sub = p.add_subparsers(dest="verb", required=True, metavar="{get,call,proxy}")
+
+    g = sub.add_parser("get", help="GET a server endpoint, e.g. /health or /events?...")
+    g.add_argument("path")
+
+    c = sub.add_parser("call", help="call a server endpoint with a method and a body, e.g. PUT /state")
+    c.add_argument("method")
+    c.add_argument("path")
+    c.add_argument("body", nargs="?")
+
+    x = sub.add_parser("proxy", help="call GitHub or Gitee through the /proxy envelope")
+    x.add_argument("method")
+    x.add_argument("path")
+    x.add_argument("body", nargs="?")
+    x.add_argument("--platform", default="github", choices=["github", "gitee"])
+
+    args = p.parse_args(argv)
+    base, token = credentials()
+
+    if args.verb == "get":
+        return send(base, token, "GET", args.path, None, args.indent)
+    if args.verb == "call":
+        return send(base, token, args.method.upper(), args.path, read_body(args.body), args.indent)
+    return send(base, token, "POST", "/proxy", {
+        "platform": args.platform,
+        "method": args.method.upper(),
+        "path": args.path,
+        "body": read_body(args.body),
+    }, args.indent)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
