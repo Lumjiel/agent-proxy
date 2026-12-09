@@ -55,6 +55,8 @@ func (s *server) mainRoutes() http.Handler {
 			s.handleAbout(w, r)
 		case "/agents.md":
 			s.handleGuide(w, r)
+		case "/hooks/pre-push":
+			s.requireIdentity(s.handlePrePushHook)(w, r)
 		case "/state":
 			s.requireIdentity(s.handleState)(w, r)
 		case "/recall":
