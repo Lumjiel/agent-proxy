@@ -142,7 +142,14 @@ func (s *server) runOn(m machine, cmdText string, timeout time.Duration, rid, ap
 	payload := "exec " + rid + " " + app + " " +
 		strconv.Itoa(int(timeout.Seconds())) + " " +
 		base64.StdEncoding.EncodeToString([]byte(cmdText))
+	return s.runPayload(m, payload, timeout)
+}
 
+// runPayload hands one already-built payload line to the machine's
+// forced-command script over SSH and returns what came back. The payload is
+// the target's own vocabulary (`exec …`, `deploy …`); this side only
+// addresses the machine and enforces a deadline.
+func (s *server) runPayload(m machine, payload string, timeout time.Duration) (stdout, stderr string, exit int, timedOut bool, err error) {
 	sshBin := s.cfg.SSHPath
 	if sshBin == "" {
 		sshBin = "ssh"
@@ -242,14 +249,22 @@ func (c *capped) String() string {
 	return c.buf.String()
 }
 
-// auditOps writes the ops-specific audit line. The command text is recorded
-// verbatim: it is the only place the operator can see what actually ran.
+// auditOps writes the ops-specific audit line for /ops/exec. The command text
+// is recorded verbatim: it is the only place the operator can see what
+// actually ran.
 func (s *server) auditOps(rid, app, host, cmdText string, status, exit int, ms int64, outBytes int, timedOut bool, note string) {
+	s.auditOpsAt(rid, app, "/ops/exec", host, cmdText, status, exit, ms, outBytes, timedOut, note)
+}
+
+// auditOpsAt is auditOps for any ops endpoint: path says which one, and
+// cmdText is whatever that endpoint actually sent (a command for /ops/exec,
+// "project@ref" for /ops/deploy).
+func (s *server) auditOpsAt(rid, app, path, host, cmdText string, status, exit int, ms int64, outBytes int, timedOut bool, note string) {
 	rec := map[string]interface{}{
 		"rid":          rid,
 		"app":          app,
 		"method":       "POST",
-		"path":         "/ops/exec",
+		"path":         path,
 		"status":       http.StatusOK,
 		"host":         host,
 		"cmd":          cmdText,

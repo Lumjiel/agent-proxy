@@ -78,6 +78,10 @@ func (s *server) mainRoutes() http.Handler {
 			// role check inside the handler anyway. Loopback ops listener
 			// stays for a future ops.ap subdomain.
 			s.requireIdentity(s.handleOpsExec)(w, r)
+		case "/ops/deploy":
+			// Same reasoning as /ops/exec: authority is the role check, and
+			// a deploy has to be reachable where the agents already are.
+			s.requireIdentity(s.handleOpsDeploy)(w, r)
 		default:
 			s.handleUnknown(w, r)
 		}
@@ -94,6 +98,8 @@ func (s *server) opsRoutes() http.Handler {
 			// Machine-level authority comes from roles (checked inside), so a
 			// registered APP with any capability may try; the role check decides.
 			s.requireIdentity(s.handleOpsExec)(w, r)
+		case r.URL.Path == "/ops/deploy":
+			s.requireIdentity(s.handleOpsDeploy)(w, r)
 		case r.URL.Path == "/admin/token/issue":
 			s.requireCapability(capAdmin, s.handleTokenIssue)(w, r)
 		case r.URL.Path == "/admin/token/revoke":

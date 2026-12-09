@@ -69,6 +69,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
 			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
 			"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
+			"POST /ops/deploy":           "ops/admin: deploy one project on one machine from that project's recipe on the machine; the machine builds, preflights on a spare port, backs up, swaps atomically, restarts, checks health and version, and rolls back by itself if anything fails",
 			"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
 			"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately",
 			"/ui/*":                      "reserved for the operator console; returns 501 in this build",
@@ -80,6 +81,12 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"returns":  "exit_code, stdout, stderr, duration_ms, truncated, timed_out",
 			"limits":   "one command per call, timeout <= 600s, no interactive stdin, 1 MiB of output per stream",
 			"boundary": "your roles decide which machines you may touch; what the command may do is decided on the machine (system user + sudo), not here",
+			"deploy": map[string]string{
+				"call":     `{"host": "nj-1", "project": "agent-proxy", "ref": "main"}`,
+				"recipe":   "the machine reads /etc/agent-ops/deploy/<project>.recipe: where the code comes from, how it is built, what is replaced, which service is restarted, which health port answers, how the preflight runs",
+				"rails":    "the machine refuses a ref that is not already merged, preflights the new build on a spare port, backs up, swaps atomically, restarts, then requires health and the expected version — and restores the previous file itself if any of that fails",
+				"one_call": "the whole deployment is one host-side command, so a deploy that restarts this very service does not lose its caller and can still roll back",
+			},
 			"machines": machineList(s.hosts.list()),
 		},
 
