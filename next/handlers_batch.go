@@ -31,7 +31,13 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		Ref            string   `json:"ref"`
 		Paths          []string `json:"paths"`
 		IncludeContent bool     `json:"include_content"`
-		Strict         bool     `json:"strict"`
+		// IncludeSHA asks for the real blob sha per file (issue #101). On
+		// GitHub that means the JSON envelope instead of the raw body: the raw
+		// media type carries the bytes but no sha, which is exactly why
+		// /batch-read never returned one. The envelope costs about a third more
+		// bytes, so it stays opt-in rather than always on.
+		IncludeSHA bool `json:"include_sha"`
+		Strict     bool `json:"strict"`
 	}
 	if status, err := s.readJSONBody(r, &req); err != nil {
 		writeErrID(w, rid, status, err.Error())
@@ -81,7 +87,8 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		go func(i int, p string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			sha, size, plain, status, err := s.fetchFile(batchCtx, req.Platform, req.Owner, req.Repo, p, req.Ref, token, true)
+			raw := !req.IncludeSHA
+			sha, size, plain, status, err := s.fetchFile(batchCtx, req.Platform, req.Owner, req.Repo, p, req.Ref, token, raw)
 			res := itemResult{Path: p, Status: status}
 			if err != nil {
 				res.Error = err.Error()
