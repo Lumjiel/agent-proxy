@@ -42,7 +42,25 @@ go test -count=1 -race ./...   # 必须全绿
 | 门禁脚本细节 | `docs/ci/protocol-gate.md` |
 | 改 `next/` 里的代码 | `next/AGENTS.md` |
 
-## 五、这个项目特有的几条
+## 五、写在哪里（操作者的口令怎么听）
+
+一句话：**状态进项目文件，教训进记忆，任务进 issue，规矩进文档**；同一件事只写一处，别处只留指针。
+完整版在服务器手册 `GET <服务器地址>/agents.md` 第十一节。
+
+| 写哪 | 写什么 |
+|---|---|
+| ① 代理端项目文件 `shared/project/Lumjiel/agent-proxy` | 进度与状态：`in_flight` / `next` / `blockers` / `pending_operator` |
+| ② 代理端记忆 `shared/knowledge/<topic>` | 以后还会踩的教训与约定 |
+| ③ GitHub issue | 只装"一件要做的事" |
+| ④ 代码里的文档（本文件、服务器手册、`README.md`） | 只放规矩，不放状态 |
+
+- **每次合并或上线后，agent 自己更新 ①**，不用操作者开口。
+- **操作者说「更新一下相应的文档 / 记忆」= 维护本项目当前上下文，只写 ① + ②**；不要顺手开 issue，也不要条件反射去改本文件。
+- **③ 只在两种时候开**：操作者明确要求；或确实必要（改代码时门禁要求提交引用一条带 `layer-N` + `type:*` 的 issue）。
+- **④ 只在操作者明确说「改规矩」时才动**。
+- 开工时 ① 已经在手边：`GET <服务器地址>/about?owner=Lumjiel&repo=agent-proxy` 一次返回项目文件与最近 10 条事件。
+
+## 六、这个项目特有的几条
 
 - 提交信息末尾的 `Source-App:` 用 `GET /about` 里 `you.app` 的值（写旧名字会让门禁变红）。
 - 调代理用 `scripts/ap`（`get` / `call` / `proxy`），**不要为一次调用现写脚本**；`scripts/ap --help` 自解释。
