@@ -77,7 +77,10 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 	// of the extra bytes. Gitee has no raw media type, always JSON.
 	wantSHA := strings.EqualFold(strings.TrimSpace(q.Get("sha")), "1")
 	useRaw := !wantSHA
-	sha, size, plain, status, ferr := s.fetchFile(r.Context(), platform, owner, repo, filePath, branch, token, useRaw)
+	sha, size, plain, status, upHdr, ferr := s.fetchFileWithHeaders(r.Context(), platform, owner, repo, filePath, branch, token, useRaw)
+	// The platform's rate-limit headers are the answer to "when may I come
+	// back"; dropping them left the caller with a bare 403 (issue #103).
+	copyRateHeaders(w.Header(), upHdr)
 	s.auditCompat(rid, fp, platform, "GET", filePath, status, "read")
 	if ferr != nil {
 		if status == http.StatusNotFound {
@@ -93,7 +96,11 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, body)
 			return
 		}
-		writeErrID(w, rid, status, ferr.Error())
+		msg := ferr.Error()
+		if hint := rateHint(upHdr); hint != "" && (status == http.StatusForbidden || status == http.StatusTooManyRequests) {
+			msg = hint + " (" + msg + ")"
+		}
+		writeErrID(w, rid, status, msg)
 		return
 	}
 

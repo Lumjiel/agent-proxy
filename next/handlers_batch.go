@@ -80,6 +80,10 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 		Error   string `json:"error,omitempty"`
 	}
 	results := make([]itemResult, len(req.Paths))
+	// Every item talks to the same platform, so one header set answers for the
+	// batch; the last one that carried rate headers wins (issue #103).
+	var rateMu sync.Mutex
+	var rateHdr http.Header
 	var wg sync.WaitGroup
 	for i, p := range req.Paths {
 		wg.Add(1)
@@ -88,7 +92,12 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			raw := !req.IncludeSHA
-			sha, size, plain, status, err := s.fetchFile(batchCtx, req.Platform, req.Owner, req.Repo, p, req.Ref, token, raw)
+			sha, size, plain, status, hdr, err := s.fetchFileWithHeaders(batchCtx, req.Platform, req.Owner, req.Repo, p, req.Ref, token, raw)
+			if hdr != nil && hdr.Get("X-RateLimit-Remaining") != "" {
+				rateMu.Lock()
+				rateHdr = hdr
+				rateMu.Unlock()
+			}
 			res := itemResult{Path: p, Status: status}
 			if err != nil {
 				res.Error = err.Error()
@@ -109,6 +118,9 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 			failed++
 		}
 	}
+	rateMu.Lock()
+	copyRateHeaders(w.Header(), rateHdr)
+	rateMu.Unlock()
 	elapsed := time.Since(start).Milliseconds()
 	out := map[string]interface{}{
 		"ref":        req.Ref,
