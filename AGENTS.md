@@ -36,6 +36,7 @@ go test -count=1 -race ./...   # 必须全绿
 | 接口怎么调、我是哪个 app、开工先读什么 | `GET <服务器地址>/about`（权威，永远最新） |
 | 项目分几层、现在到哪了 | `README.md` 的层状态表、`docs/layered-architecture.md` |
 | 接下来做什么 | 云端 issue **#69** |
+| 新容器怎么接入 | `docs/bootstrap.md`：注票 → `curl /client/install` → clone 即可 push |
 | 协作怎么用（键值、认领、客观事件） | `docs/layer3-collab.md` |
 | 记忆怎么用（检索、只追加、过期） | `docs/layer4-memory.md` |
 | 服务器运维接口 | `docs/layer2-ops.md` |
