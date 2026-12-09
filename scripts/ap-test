@@ -389,6 +389,10 @@ def main():
     check("(r) doctor verdict says 推不了", "推不了" in combined, combined)
     check("(r) doctor no token", FAKE_TOKEN not in combined, combined)
 
+    rh = run(["doctor", "-h"], repo, env)
+    check("(r) doctor help states purpose", "诊断" in rh.stdout, rh.stdout)
+    check("(r) doctor help states exit codes", "退出码" in rh.stdout, rh.stdout)
+
     rj = run(["doctor", "--json"], repo, env)
     try:
         doc = json.loads(rj.stdout)
@@ -397,6 +401,9 @@ def main():
               len(doc.get("checks", [])) == 6, rj.stdout)
         check("(r) doctor --json has verdict", bool(doc.get("verdict")), rj.stdout)
         check("(r) doctor --json exit code", doc.get("exit") == 1, rj.stdout)
+        check("(r) doctor --json rehearsal_failure enum",
+              doc.get("rehearsal_failure") in
+              {"rejected", "no_credential", "network", "other"}, rj.stdout)
     except ValueError:
         check("(r) doctor --json parses", False, rj.stdout)
 
@@ -484,6 +491,52 @@ def main():
               not os.path.isfile(os.path.join(home7, ".config", "agent-proxy", "git-credential")))
     finally:
         srv.shutdown()
+
+    # (v) installer renders the broker host into the helper; no placeholder
+    # survives; with no ticket, a matching host exits 1 with a hint, evil silent.
+    helper_src = open(os.path.join(repo_ap_dir, "git-credential"), "rb").read()
+    ap_src = open(AP, "rb").read()
+
+    class _Stub2(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = ap_src if self.path.startswith("/client/ap") else helper_src
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-SHA256", hashlib.sha256(body).hexdigest())
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv2 = http.server.HTTPServer(("127.0.0.1", 0), _Stub2)
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    try:
+        home9 = os.path.join(root, "home9")
+        os.makedirs(home9)
+        env9 = clean_env(home9)
+        env9["AGENT_PROXY_BASE"] = "http://127.0.0.1:%d" % srv2.server_port
+        pr = subprocess.run(["sh", inst], env=env9, text=True, capture_output=True)
+        combined = pr.stdout + pr.stderr
+        check("(v) rendered install exits 0", pr.returncode == 0, combined)
+        helper9 = os.path.join(home9, ".config", "agent-proxy", "git-credential")
+        h9 = open(helper9, encoding="utf-8").read()
+        check("(v) no placeholder left", "__BROKER_HOST__" not in h9, h9)
+        check("(v) broker host filled", "broker_host='127.0.0.1'" in h9, h9)
+        r = subprocess.run([helper9, "get"], cwd="/tmp", env=env9, text=True,
+                           input="protocol=https\nhost=127.0.0.1\n\n",
+                           capture_output=True)
+        check("(v) no-ticket matching host exits 1", r.returncode == 1, r.stderr)
+        check("(v) no-ticket hint names host",
+              "no token for 127.0.0.1" in r.stderr, r.stderr)
+        check("(v) no-ticket stdout empty", r.stdout == "", repr(r.stdout))
+        r = subprocess.run([helper9, "get"], cwd="/tmp", env=env9, text=True,
+                           input="protocol=https\nhost=127.0.0.1.evil.com\n\n",
+                           capture_output=True)
+        check("(v) evil variant silent",
+              r.stdout == "" and r.stderr == "", repr((r.stdout, r.stderr)))
+    finally:
+        srv2.shutdown()
 
     real_after = sha256_file(REAL_CRED)
     check("real shared credentials file unchanged", real_before == real_after,

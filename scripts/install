@@ -21,7 +21,7 @@ ap_bin="${bin_dir}/ap"
 
 mkdir -p "$bin_dir" "$cfg_dir"
 
-fetch() { # url dest mode
+fetch_validated() { # url -> validated tmp path; checks length and checksum
   tmp="$(mktemp)"
   hdr="$(mktemp)"
   if ! curl -fsSL "$1" -D "$hdr" -o "$tmp"; then
@@ -41,13 +41,31 @@ fetch() { # url dest mode
     echo "install: $1 truncated or checksum mismatch (len $got_len/$want_len, sha $got_sha/$want_sha); refusing to install" >&2
     exit 1
   fi
-  chmod "$3" "$tmp"
-  mv "$tmp" "$2"
   rm -f "$hdr"
+  printf '%s' "$tmp"
 }
 
-fetch "$base/client/ap" "$ap_bin" 0755
-fetch "$base/client/git-credential" "$helper" 0700
+ap_tmp="$(fetch_validated "$base/client/ap")"
+chmod 0755 "$ap_tmp"
+mv "$ap_tmp" "$ap_bin"
+
+# Render the helper through the freshly installed `ap` (single source for the
+# broker-host substitution); a leftover placeholder means we cannot derive a
+# real host, so refuse to install rather than ship a helper that never matches.
+helper_tmp="$(fetch_validated "$base/client/git-credential")"
+if ! "$ap_bin" render-helper < "$helper_tmp" > "$helper_tmp.rendered"; then
+  rm -f "$helper_tmp" "$helper_tmp.rendered"
+  echo "install: cannot render the credential helper; check AGENT_PROXY_BASE" >&2
+  exit 1
+fi
+if grep -q '__BROKER_HOST__' "$helper_tmp.rendered"; then
+  rm -f "$helper_tmp" "$helper_tmp.rendered"
+  echo "install: helper still carries the broker-host placeholder; refusing to install" >&2
+  exit 1
+fi
+chmod 0700 "$helper_tmp.rendered"
+mv "$helper_tmp.rendered" "$helper"
+rm -f "$helper_tmp"
 
 # Global helper: keep every other entry and its order, drop only ours (the old
 # `scripts/ap git-credential` form or this helper), then append ours once.
