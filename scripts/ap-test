@@ -16,7 +16,10 @@ Covers the layer-0 acceptance checks that do not need a live broker:
   (f) `ap git-credential get` answers username and password
   (g) with the credentials file gone, the failure message says to run
       `ap setup` and never prints the token
+  (h) a non-https origin carrying userinfo is refused without echoing the
+      token; the real shared credentials file is byte-identical before/after
 """
+import hashlib
 import importlib.machinery
 import importlib.util
 import os
@@ -29,6 +32,14 @@ import tempfile
 AP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ap")
 FAKE_TOKEN = "fake-token-abc"
 FAKE_URL = "https://%s@example.invalid/x.git" % FAKE_TOKEN
+REAL_CRED = os.path.expanduser("~/.config/agent-proxy/credentials")
+
+
+def sha256_file(path):
+    try:
+        return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    except OSError:
+        return None
 
 failures = []
 verbose = "-v" in sys.argv
@@ -77,6 +88,7 @@ def main():
         print("cannot find sibling script: %s" % AP)
         return 1
 
+    real_before = sha256_file(REAL_CRED)
     root = tempfile.mkdtemp(prefix="ap-test-")
     home = os.path.join(root, "home")
     repo = os.path.join(root, "repo")
@@ -175,6 +187,29 @@ def main():
     check("(g) missing credentials exits non-zero", r.returncode != 0)
     check("(g) message says to run `ap setup`", "ap setup" in combined, combined)
     check("(g) message never prints the token", FAKE_TOKEN not in combined)
+
+    # (h) non-https origin carrying userinfo: refuse without echoing the token
+    home2 = os.path.join(root, "home2")
+    repo2 = os.path.join(root, "repo2")
+    os.makedirs(home2)
+    os.makedirs(repo2)
+    env2 = clean_env(home2)
+    subprocess.run(["git", "init", "-q", repo2], check=True)
+    subprocess.run(["git", "remote", "add", "origin",
+                    "http://%s@example.invalid/x.git" % FAKE_TOKEN],
+                   cwd=repo2, check=True)
+    r = run(["setup"], repo2, env2)
+    combined = r.stdout + r.stderr
+    check("(h) non-https setup exits non-zero", r.returncode != 0, combined)
+    check("(h) output keeps scheme/host/path", "http://***@example.invalid/x.git" in combined,
+          combined)
+    check("(h) output never prints the token", FAKE_TOKEN not in combined, combined)
+    check("(h) isolated HOME gets no credentials file",
+          not os.path.exists(os.path.join(home2, ".config", "agent-proxy", "credentials")))
+
+    real_after = sha256_file(REAL_CRED)
+    check("real shared credentials file unchanged", real_before == real_after,
+          "%s -> %s" % (real_before, real_after))
 
     shutil.rmtree(root, ignore_errors=True)
 

@@ -133,6 +133,24 @@ def fingerprint(token):
     return hashlib.sha256(token.encode()).hexdigest()[:8]
 
 
+def redact_url(url):
+    """URL with any userinfo masked as `***`, safe for error/diagnostic output.
+
+    scheme/host/port/path/query are kept; username and password never leave
+    the process. A string that does not parse as a URL is masked wholesale.
+    """
+    if not url:
+        return "***"
+    p = urllib.parse.urlparse(url)
+    if not p.scheme or not p.netloc:
+        return "***"
+    netloc = p.netloc.split("@")[-1]
+    if p.username:
+        netloc = "***@" + netloc
+    return urllib.parse.urlunparse(
+        (p.scheme, netloc, p.path, p.params, p.query, p.fragment))
+
+
 def git(*args, check=True):
     return subprocess.run(["git"] + list(args), text=True,
                            capture_output=True, check=check)
@@ -165,7 +183,7 @@ def send(base, token, method, path, payload, indent):
         raw, status = e.read().decode(), e.code
     except urllib.error.URLError as e:
         sys.exit("cannot reach %s: %s — "
-                 "check AGENT_PROXY_BASE, or %s" % (base, e.reason, CRED_HINT))
+                 "check AGENT_PROXY_BASE, or %s" % (redact_url(base), e.reason, CRED_HINT))
     try:
         raw = json.dumps(json.loads(raw), ensure_ascii=False, indent=2 if indent else None)
     except ValueError:
@@ -188,7 +206,8 @@ def cmd_setup():
                  "add one before running setup")
     p = urllib.parse.urlparse(url)
     if p.scheme != "https" or not p.hostname:
-        sys.exit("ap setup: origin %s is not an https URL; leaving it as-is" % url)
+        sys.exit("ap setup: origin %s is not an https URL; leaving it as-is"
+                 % redact_url(url))
 
     remote_token = (p.password or p.username) if p.username else None
     remote_user = p.username if p.password else None
@@ -230,7 +249,7 @@ def cmd_setup():
         git("config", "--local", "--add", "credential.helper", helper_cmd)
 
     print("ap setup:")
-    print("  base:            %s" % base)
+    print("  base:            %s" % redact_url(base))
     print("  credentials:     %s (0600)" % CRED_FILE)
     print("  app:             %s" % app)
     print("  token fingerprint: %s" % fingerprint(token))
