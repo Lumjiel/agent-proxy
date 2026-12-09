@@ -64,6 +64,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		"endpoints": map[string]string{
 			"GET /health":                "liveness + version + registered APP count",
 			"GET /about":                 "this document",
+			"GET /agents.md":             "the operating manual for every agent: iron rules, the change workflow, branch and issue conventions, the gate. Project-specific additions live in that project's own AGENTS.md",
 			"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
 			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
 			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
@@ -98,6 +99,12 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"expected_rev":         "always send expected_rev when updating an existing key; a 409 means read, merge, retry",
 			"claims":               s.claimSummary(),
 			"events":               "the server appends objective events to shared/project/<owner>/<repo>/log-<YYYYMM> by itself; you do not write them",
+		},
+
+		"guide": map[string]string{
+			"manual":  "GET /agents.md — the operating manual, served by this server so every project gets the same rules",
+			"order":   "read it first, then the project's own AGENTS.md, which adds project detail and wins on conflict",
+			"roadmap": "each project keeps one long-lived roadmap issue: the only place that says what comes next",
 		},
 
 		"memory": s.memoryBlock(id.App),
