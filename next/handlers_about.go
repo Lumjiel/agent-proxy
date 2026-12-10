@@ -84,29 +84,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"unknown": "an unregistered, revoked or expired ticket gets 401 on everything except /health and /about",
 		},
 
-		"endpoints": map[string]string{
-			"GET /health":                "liveness + version + registered APP count",
-			"GET /about":                 "this document; add ?owner=<owner>&repo=<repo> and it also carries that project's file and the last 10 events the server recorded for it, so a session starts with one call",
-			"GET /hooks/pre-push":        "a pre-push hook with your own APP name already in it: install it once per clone and a commit without the Source-App / Issue trailers is refused before the push instead of after",
-			"GET /agents.md":             "the operating manual for every agent: iron rules, the change workflow, branch and issue conventions, the gate. Project-specific additions live in that project's own AGENTS.md",
-			"GET /client/ap":             "the `ap` client script itself, plain text; byte-identical to scripts/ap in the repo",
-			"GET /client/git-credential": "standalone git credential helper sh script: host match is the gate, it never prints a ticket for another host",
-			"GET /client/install":        "POSIX sh installer: drops `ap` into ~/.local/bin and the helper into ~/.config/agent-proxy, sets the global credential helper; idempotent, never prints the token",
-			"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
-			"GET /events":                "what the server itself recorded for one project: GET /events?owner=Lumjiel&repo=agent-proxy[&month=YYYYMM][&limit=N] — the last N objective events (merged PRs, issues opened and closed, pushed branches, project writes), oldest first. Best effort, not a ledger",
-			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
-			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
-			"POST /claim/release":        "give an issue back: only the holder or an admin token may release it; the claim is archived, never deleted",
-			"POST /auth/token":           "root ticket mints a 10-minute session ticket; the session cannot mint more sessions",
-			"POST /auth/token/rotate":    "rotate this APP's root ticket; the old root stops working immediately and the new plaintext is returned once",
-			"POST /admin/session/revoke": "admin only: invalidate every session ticket minted for one APP",
-			"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
-			"POST /ops/deploy":           "ops/admin: deploy one project on one machine from that project's recipe on the machine; the machine builds, preflights on a spare port, backs up, swaps atomically, restarts, checks health and version, and rolls back by itself if anything fails",
-			"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
-			"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately. It cannot be undone, so the app name must be sent twice (\"confirm\")",
-			"POST /admin/project/init":   "admin only, ops listener: bring one GitHub repository under the collaboration rules in a single call — the standard label set, the roadmap issue, the shared project file. Create-if-missing everywhere, so calling it again changes nothing",
-			"/ui/*":                      "reserved for the operator console; returns 501 in this build",
-		},
+		"endpoints": aboutEndpoints(),
 
 		"ops": map[string]interface{}{
 			"listener": "POST /ops/exec, /admin/* and /ui/* are served on a separate port; the main port does not have them",
@@ -124,11 +102,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"machines": machineList(s.hosts.list()),
 		},
 
-		"iron_rules": []string{
-			"Never output the token — not in replies, not in reasoning, not in logs.",
-			"Never ask for the GitHub/Gitee keys themselves; they are injected server-side and are unreachable to you.",
-			"No mechanical retries: read the error (it carries request_id), fix the cause, then retry.",
-		},
+		"iron_rules": aboutIronRules(),
 
 		"collab": map[string]interface{}{
 			"start_work": []string{
@@ -243,4 +217,45 @@ func rolesOrEmpty(r []string) []string {
 		return []string{}
 	}
 	return r
+}
+
+// aboutEndpoints is the one list of what this build serves. /about returns it
+// as JSON and the overview page renders the same list, so a person and an
+// agent can never be shown two different answers.
+func aboutEndpoints() map[string]string {
+	return map[string]string{
+		"GET /":                      "this overview page, for people; the same document as GET /about, rendered",
+		"GET /health":                "liveness + version + registered APP count",
+		"GET /about":                 "this document; add ?owner=<owner>&repo=<repo> and it also carries that project's file and the last 10 events the server recorded for it, so a session starts with one call",
+		"GET /hooks/pre-push":        "a pre-push hook with your own APP name already in it: install it once per clone and a commit without the Source-App / Issue trailers is refused before the push instead of after",
+		"GET /agents.md":             "the operating manual for every agent: iron rules, the change workflow, branch and issue conventions, the gate. Project-specific additions live in that project's own AGENTS.md",
+		"GET /client/ap":             "the `ap` client script itself, plain text; byte-identical to scripts/ap in the repo",
+		"GET /client/git-credential": "standalone git credential helper sh script: host match is the gate, it never prints a ticket for another host",
+		"GET /client/install":        "POSIX sh installer: drops `ap` into ~/.local/bin and the helper into ~/.config/agent-proxy, sets the global credential helper; idempotent, never prints the token",
+		"GET|PUT|POST|DELETE /state": "key/value memory: scope shared or app:<you>; PUT replaces, POST appends to an array, DELETE archives",
+		"GET /events":                "what the server itself recorded for one project: GET /events?owner=Lumjiel&repo=agent-proxy[&month=YYYYMM][&limit=N] — the last N objective events (merged PRs, issues opened and closed, pushed branches, project writes), oldest first. Best effort, not a ledger",
+		"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
+		"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
+		"POST /claim/release":        "give an issue back: only the holder or an admin token may release it; the claim is archived, never deleted",
+		"POST /auth/token":           "root ticket mints a 10-minute session ticket; the session cannot mint more sessions",
+		"POST /auth/token/rotate":    "rotate this APP's root ticket; the old root stops working immediately and the new plaintext is returned once",
+		"POST /admin/session/revoke": "admin only: invalidate every session ticket minted for one APP",
+		"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
+		"POST /ops/deploy":           "ops/admin: deploy one project on one machine from that project's recipe on the machine; the machine builds, preflights on a spare port, backs up, swaps atomically, restarts, checks health and version, and rolls back by itself if anything fails",
+		"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
+		"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately. It cannot be undone, so the app name must be sent twice (\"confirm\")",
+		"POST /admin/project/init":   "admin only, ops listener: bring one GitHub repository under the collaboration rules in a single call — the standard label set, the roadmap issue, the shared project file. Create-if-missing everywhere, so calling it again changes nothing",
+		"/ui/*":                      "reserved for the operator console; returns 501 in this build",
+	}
+}
+
+// aboutIronRules are the three rules every agent working through this server
+// is held to. They are shown on the overview page for the same reason they
+// are returned by /about: a person reading the page should not have to ask.
+func aboutIronRules() []string {
+	return []string{
+		"Never output the token — not in replies, not in reasoning, not in logs.",
+		"Never ask for the GitHub/Gitee keys themselves; they are injected server-side and are unreachable to you.",
+		"No mechanical retries: read the error (it carries request_id), fix the cause, then retry.",
+	}
 }
