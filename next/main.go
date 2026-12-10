@@ -51,6 +51,14 @@ func (s *server) mainRoutes() http.Handler {
 			return
 		}
 		switch r.URL.Path {
+		case "/":
+			// A browser gets the overview page; anything else keeps the JSON
+			// answer it had before, so no agent wakes up to a web page.
+			if wantsHTML(r) {
+				s.handleOverview(w, r)
+				return
+			}
+			s.handleUnknown(w, r)
 		case "/health":
 			s.handleHealth(w, r)
 		case "/about":
