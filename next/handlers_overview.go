@@ -32,6 +32,7 @@ type overviewMachine struct {
 }
 
 type overviewData struct {
+	CSS       template.CSS
 	Version   string
 	Apps      int
 	AppNames  []string
@@ -61,6 +62,7 @@ func (s *server) overviewData(rid string) overviewData {
 	sort.Strings(apps)
 
 	return overviewData{
+		CSS:       template.CSS(webCSS),
 		Version:   version,
 		Apps:      len(apps),
 		AppNames:  apps,
@@ -106,85 +108,11 @@ const overviewHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>agent-proxy · 总览</title>
-<style>
-:root{
-  --bg:#fbfbfd; --card:#fff; --ink:#1d1d1f; --dim:#6e6e73; --line:#e5e5ea;
-  --accent:#0066cc; --ok:#1c7c3c; --warn:#b25000; --chip:#f2f2f7;
-  --shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.06);
-}
-@media (prefers-color-scheme:dark){
-  :root{
-    --bg:#000; --card:#1c1c1e; --ink:#f5f5f7; --dim:#8e8e93; --line:#2c2c2e;
-    --accent:#2997ff; --ok:#30d158; --warn:#ff9f0a; --chip:#2c2c2e;
-    --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.4);
-  }
-}
-*{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
-body{
-  margin:0; background:var(--bg); color:var(--ink);
-  font:15px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
-  -webkit-font-smoothing:antialiased;
-}
-.wrap{max-width:980px; margin:0 auto; padding:32px 20px 64px}
-header{display:flex; gap:16px; align-items:flex-start; justify-content:space-between; flex-wrap:wrap}
-h1{font-size:28px; line-height:1.2; letter-spacing:-.01em; margin:0}
-.sub{margin:6px 0 0; color:var(--dim); max-width:60ch}
-.actions{display:flex; align-items:center; gap:12px; min-height:36px}
-button{
-  font:inherit; font-weight:500; color:var(--ink); background:var(--card);
-  border:1px solid var(--line); border-radius:980px; padding:7px 16px; cursor:pointer;
-  box-shadow:var(--shadow); transition:transform .08s ease, background .15s ease, opacity .15s ease;
-}
-button:hover{background:var(--chip)}
-button:active{transform:scale(.97)}
-button:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
-button[aria-busy="true"]{opacity:.6; cursor:default; transform:none}
-#status{color:var(--dim); font-size:13px; min-height:1.2em}
-#status.bad{color:var(--warn)}
-main{margin-top:28px; display:grid; gap:16px; animation:rise .24s cubic-bezier(.2,.7,.2,1) both}
-@keyframes rise{from{opacity:0; transform:translateY(6px)} to{opacity:1; transform:none}}
-section{background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 20px; box-shadow:var(--shadow)}
-h2{font-size:13px; letter-spacing:.04em; text-transform:uppercase; color:var(--dim); margin:0 0 12px; font-weight:600}
-.facts{display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:14px 20px; margin:0}
-.facts div{min-width:0}
-.facts dt{color:var(--dim); font-size:12px; margin-bottom:2px}
-.facts dd{margin:0; font-size:17px; font-weight:600; font-variant-numeric:tabular-nums; overflow-wrap:anywhere}
-p{margin:0}
-ul,ol{margin:0; padding-left:20px}
-li{margin:4px 0}
-.chips{display:flex; flex-wrap:wrap; gap:8px; padding:0; list-style:none}
-.chips li{margin:0; background:var(--chip); border-radius:980px; padding:3px 12px; font-size:13px}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px}
-table{width:100%; border-collapse:collapse}
-td,th{text-align:left; vertical-align:top; padding:8px 10px; border-top:1px solid var(--line)}
-thead th{border-top:0; color:var(--dim); font-size:12px; font-weight:600}
-tbody tr:first-child td{border-top:0}
-td.k{white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px; padding-right:18px}
-td.d{color:var(--dim)}
-.empty{color:var(--dim)}
-.changed{animation:flash .9s ease-out both}
-@keyframes flash{from{background:var(--chip)} to{background:transparent}}
-footer{margin-top:28px; color:var(--dim); font-size:13px}
-@media (max-width:560px){
-  .wrap{padding:20px 14px 48px}
-  h1{font-size:24px}
-  section{padding:14px 14px}
-  td.k{white-space:normal; display:block; padding-bottom:0}
-  td.d{display:block; border-top:0; padding-top:2px}
-  tr{display:block; border-top:1px solid var(--line)}
-  thead{display:none}
-}
-@media (prefers-reduced-motion:reduce){
-  main{animation:none}
-  button{transition:none}
-  .changed{animation:none}
-}
-</style>
+<style>{{.CSS}}</style>
 </head>
 <body>
 <div class="wrap">
-<header>
+<header class="top">
   <div>
     <h1>agent-proxy</h1>
     <p class="sub">自托管的凭据代理：每个 APP 只持有一个令牌，真正的 GitHub / Gitee 密钥留在服务器上，由服务器代为注入。</p>
