@@ -56,7 +56,7 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		you["app"], you["capability"] = "", ""
-		you["hint"] = "this token is not registered as an APP: it can call /health and /about and nothing else. " +
+		you["how"] = "this token is not registered as an APP: it can call /health and /about and nothing else. " +
 			"Ask the operator for a token from POST /admin/token/issue."
 	}
 
@@ -96,13 +96,14 @@ func (s *server) handleAbout(w http.ResponseWriter, r *http.Request) {
 			"GET /events":                "what the server itself recorded for one project: GET /events?owner=Lumjiel&repo=agent-proxy[&month=YYYYMM][&limit=N] — the last N objective events (merged PRs, issues opened and closed, pushed branches, project writes), oldest first. Best effort, not a ledger",
 			"GET /recall":                "search memory by literal substring: hits carry a snippet and a pointer, never the whole value",
 			"POST /claim":                "claim an issue atomically: 200 you got it, 409 someone else did",
+			"POST /claim/release":        "give an issue back: only the holder or an admin token may release it; the claim is archived, never deleted",
 			"POST /auth/token":           "root ticket mints a 10-minute session ticket; the session cannot mint more sessions",
 			"POST /auth/token/rotate":    "rotate this APP's root ticket; the old root stops working immediately and the new plaintext is returned once",
 			"POST /admin/session/revoke": "admin only: invalidate every session ticket minted for one APP",
 			"POST /ops/exec":             "ops/admin, on the ops listener: run one command on one machine",
 			"POST /ops/deploy":           "ops/admin: deploy one project on one machine from that project's recipe on the machine; the machine builds, preflights on a spare port, backs up, swaps atomically, restarts, checks health and version, and rolls back by itself if anything fails",
 			"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
-			"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately",
+			"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately. It cannot be undone, so the app name must be sent twice (\"confirm\")",
 			"POST /admin/project/init":   "admin only, ops listener: bring one GitHub repository under the collaboration rules in a single call — the standard label set, the roadmap issue, the shared project file. Create-if-missing everywhere, so calling it again changes nothing",
 			"/ui/*":                      "reserved for the operator console; returns 501 in this build",
 		},

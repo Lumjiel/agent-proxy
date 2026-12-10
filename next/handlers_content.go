@@ -93,7 +93,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request) {
 				"request_id": rid,
 			}
 			if defaultedPlatform {
-				body["hint"] = fmt.Sprintf("looked on %s because platform was omitted; pass platform=%s if this repository lives there",
+				body["how"] = fmt.Sprintf("looked on %s because platform was omitted; pass platform=%s if this repository lives there",
 					platform, otherPlatform(platform))
 			}
 			writeJSON(w, http.StatusNotFound, body)

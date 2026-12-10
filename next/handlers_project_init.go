@@ -344,7 +344,7 @@ func (s *server) handleProjectInit(w http.ResponseWriter, r *http.Request) {
 		"labels":        done["labels"],
 		"roadmap_issue": done["roadmap_issue"],
 		"project_file":  done["project_file"],
-		"next":          "read GET /agents.md, then the roadmap issue; put the real goal and next steps into the project file with PUT /state (send expected_rev)",
+		"how":           "read GET /agents.md, then the roadmap issue; put the real goal and next steps into the project file with PUT /state (send expected_rev)",
 		"request_id":    rid,
 	})
 }

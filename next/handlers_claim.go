@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -111,6 +112,88 @@ func (s *server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		"key":        stateSharedScope + "/" + claimKey(req.Issue),
 		"rev":        saved.Rev,
 		"request_id": rid,
+	})
+}
+
+// handleClaimRelease gives an issue back. A claim used to be permanent: an
+// agent that died mid-task left the issue locked to it forever, and nobody
+// could pick it up again. Releasing is the way back — and it archives rather
+// than deletes, so the old record can still be read.
+//
+// Only the holder may release, or an admin token (the operator's "I am
+// unblocking this" button).
+func (s *server) handleClaimRelease(w http.ResponseWriter, r *http.Request) {
+	rid, _ := r.Context().Value(ridKey{}).(string)
+	id, _ := identityFrom(r.Context())
+
+	var req claimRequest
+	if status, err := s.readJSONBody(r, &req); err != nil {
+		s.audit(rid, id.App, r.Method, r.URL.Path, status, "bad body")
+		writeErrID(w, rid, status, err.Error())
+		return
+	}
+	if req.Issue < 1 {
+		writeErrID(w, rid, http.StatusBadRequest, "issue must be a positive number")
+		return
+	}
+	if id.Cap == capRO {
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusForbidden, "release with "+string(id.Cap))
+		writeErrID(w, rid, http.StatusForbidden, "releasing a claim needs the rw, ops or admin capability")
+		return
+	}
+
+	claimMu.Lock()
+	prev, found, err := s.state.read(stateSharedScope, claimKey(req.Issue))
+	var holder claimRecord
+	if err == nil && found {
+		_ = json.Unmarshal(prev.Value, &holder)
+	}
+	if err == nil && found && holder.App != id.App && id.Cap != capAdmin {
+		claimMu.Unlock()
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusConflict,
+			fmt.Sprintf("release refused on #%d held by %s", req.Issue, holder.App))
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"error":      "someone else holds this issue",
+			"issue":      req.Issue,
+			"claimed_by": holder.App,
+			"claimed_at": holder.ClaimedAt,
+			"how":        "ask the holder to release it with POST /claim/release, or use an admin token",
+			"request_id": rid,
+		})
+		return
+	}
+	var rel string
+	if err == nil && found {
+		rel, err = s.state.archive(stateSharedScope, claimKey(req.Issue))
+	}
+	claimMu.Unlock()
+
+	if err != nil && !os.IsNotExist(err) {
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusInternalServerError, "release failed")
+		writeErrID(w, rid, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found || os.IsNotExist(err) {
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusNotFound, fmt.Sprintf("nothing held #%d", req.Issue))
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{
+			"error":      "nobody holds this issue",
+			"issue":      req.Issue,
+			"how":        "there is nothing to release; POST /claim takes it",
+			"request_id": rid,
+		})
+		return
+	}
+
+	s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusOK,
+		fmt.Sprintf("released #%d held by %s", req.Issue, holder.App))
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"released":    true,
+		"issue":       req.Issue,
+		"app":         holder.App,
+		"released_by": id.App,
+		"archive":     rel,
+		"note":        "nothing was deleted: the claim was archived and can still be read; POST /claim takes the issue again",
+		"request_id":  rid,
 	})
 }
 

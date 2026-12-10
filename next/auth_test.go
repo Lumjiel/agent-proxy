@@ -41,8 +41,8 @@ func TestAboutAnswersAnUnregisteredTokenAndSaysSo(t *testing.T) {
 	if you["registered"] != false {
 		t.Errorf("you.registered = %v, want false", you["registered"])
 	}
-	if hint, _ := you["hint"].(string); !strings.Contains(hint, "/admin/token/issue") {
-		t.Errorf("you.hint = %q, want it to name the way to get a token", hint)
+	if how, _ := you["how"].(string); !strings.Contains(how, "/admin/token/issue") {
+		t.Errorf("you.how = %q, want it to name the way to get a token", how)
 	}
 }
 

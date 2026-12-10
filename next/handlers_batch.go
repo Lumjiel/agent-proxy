@@ -137,7 +137,7 @@ func (s *server) handleBatchRead(w http.ResponseWriter, r *http.Request) {
 	}
 	if batchCtx.Err() == context.DeadlineExceeded {
 		out["timeout"] = true
-		out["hint"] = "batch window elapsed: completed items above are real, failed items may be retried"
+		out["how"] = "batch window elapsed: completed items above are real, failed items may be retried"
 	}
 	status := http.StatusOK
 	if req.Strict && failed > 0 {

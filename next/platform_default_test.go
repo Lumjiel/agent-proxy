@@ -113,9 +113,9 @@ func TestReadNotFoundNamesPlatformAndWayOut(t *testing.T) {
 	if body["platform"] != "github" {
 		t.Fatalf("404 must name the platform, got %v", body["platform"])
 	}
-	hint, _ := body["hint"].(string)
-	if !strings.Contains(hint, "gitee") {
-		t.Fatalf("404 must say how to reach the other platform, got hint %q", hint)
+	how, _ := body["how"].(string)
+	if !strings.Contains(how, "gitee") {
+		t.Fatalf("404 must say how to reach the other platform, got how %q", how)
 	}
 }
 

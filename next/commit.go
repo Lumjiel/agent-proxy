@@ -146,7 +146,7 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 		safe := sanitizeUpstreamErr(err)
 		return http.StatusBadGateway, mustJSON(map[string]string{
 			"error": safe, "request_id": rid,
-			"hint": "upstream unreachable while reading current sha; retry later",
+			"how": "upstream unreachable while reading current sha; retry later",
 		})
 	}
 	cacheKey := shaKey(req.Platform, req.Owner, req.Repo, req.Branch, req.Path)
@@ -204,7 +204,7 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 	if err != nil {
 		safe := sanitizeUpstreamErr(err)
 		return http.StatusBadGateway, mustJSON(map[string]string{
-			"error": safe, "request_id": rid, "hint": "upstream unreachable; retry later",
+			"error": safe, "request_id": rid, "how": "upstream unreachable; retry later",
 		})
 	}
 	defer resp.Body.Close()
@@ -228,16 +228,16 @@ func (s *server) doCommit(ctx context.Context, rid, fp string, req commitRequest
 		if status == http.StatusUnprocessableEntity && shaConflict {
 			status = http.StatusConflict
 		}
-		hint := "the platform rejected the write; read the reason"
+		how := "the platform rejected the write; read the reason"
 		if shaConflict {
-			hint = "the file changed since you read it: re-read it (/read?sha=1), merge your change, retry with the new sha; do NOT blind-retry with the old sha"
+			how = "the file changed since you read it: re-read it (/read?sha=1), merge your change, retry with the new sha; do NOT blind-retry with the old sha"
 		}
 		return status, mustJSON(map[string]interface{}{
 			"error":           "upstream rejected the write",
 			"upstream_status": resp.StatusCode,
 			"reason":          json.RawMessage(mustJSON(clip(string(data), 500))),
 			"request_id":      rid,
-			"hint":            hint,
+			"how":             how,
 		})
 	}
 	return resp.StatusCode, data
