@@ -44,7 +44,7 @@ func TestThree401MessagesAreDistinct(t *testing.T) {
 	// revoked rather than unknown.
 	other := issueApp(t, ops, admin, "to-be-revoked", "rw")
 	if status, _ := call(t, ops, http.MethodPost, "/admin/token/revoke", admin,
-		map[string]interface{}{"app": "to-be-revoked"}); status != http.StatusOK {
+		map[string]interface{}{"app": "to-be-revoked", "confirm": "to-be-revoked"}); status != http.StatusOK {
 		t.Fatalf("revoke: want 200")
 	}
 	status, out = call(t, ts, http.MethodGet, "/state?scope=app:doubao", other, nil)

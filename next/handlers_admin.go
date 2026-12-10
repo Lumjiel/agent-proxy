@@ -21,6 +21,10 @@ type issueRequest struct {
 
 type revokeRequest struct {
 	App string `json:"app"`
+	// Confirm must repeat the app name. Revoking cannot be undone — the APP
+	// is locked out of every call until a new token is issued — so a mistyped
+	// or half-filled request must not be able to do it.
+	Confirm string `json:"confirm"`
 }
 
 func (s *server) handleTokenIssue(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +89,28 @@ func (s *server) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
 	if req.App == "" {
 		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusBadRequest, "missing app")
 		writeErrID(w, rid, http.StatusBadRequest, "app is required")
+		return
+	}
+	// Existence first: asking the operator to confirm a revoke of something
+	// that is not registered would be asking a question with no answer.
+	if _, known := s.reg.entry(req.App); !known {
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusNotFound, "revoke unknown app")
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{
+			"error":      "no APP by that name",
+			"app":        req.App,
+			"how":        "GET /about lists the registered APPs; POST /admin/token/issue mints a new one",
+			"request_id": rid,
+		})
+		return
+	}
+	if req.Confirm != req.App {
+		s.audit(rid, id.App, r.Method, r.URL.Path, http.StatusBadRequest, "revoke without confirm")
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"error":      "revoking an APP cannot be undone",
+			"app":        req.App,
+			"how":        "send the app name twice: {\"app\":\"" + req.App + "\",\"confirm\":\"" + req.App + "\"}",
+			"request_id": rid,
+		})
 		return
 	}
 	e, err := s.reg.remove(req.App)

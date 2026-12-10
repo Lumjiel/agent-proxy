@@ -27,6 +27,7 @@
 
 1. **对齐**：`git fetch`；看项目的**路线图 issue**，确认这件事还没人做。
 2. **认领**：按下面第五节开一条 issue，并认领它（`POST /claim`）。拿到 200 才开工；拿到 409 说明别人认了，**换一条做，别抢**。
+   **做不下去就还回去**：`POST /claim/release {"issue": n}` —— 只有持有者本人或 admin 令牌能放，放了别人才能接手。认领不是永久锁：agent 挂了、方向变了，就放掉，别让一条 issue 永远卡在你手里。
 3. **分支**：按第四节选类型起名，从 `origin/main` 开。
 4. **改 + 验证**：改完在本地把项目要求的检查跑完（这个项目要求什么，写在它自己的 `AGENTS.md` 里）。
 5. **PR**：按第八节写描述，推上去，**等云端检查全绿**。
@@ -154,7 +155,7 @@ curl -fsS -H "Authorization: Bearer $AGENT_PROXY_TOKEN" \
 |---|---|
 | 给 issue 打 `hold` 标签 | 这条 issue 的一切 PR 被门禁拒绝（唯一的合并刹车） |
 | 保护分支名单 | 禁止经代理直接推 `main` 等分支 |
-| 撤销令牌 / 撤回 APP | 立刻失效 |
+| 撤销令牌 / 撤回 APP | 立刻失效。**不可撤销**，所以请求里要把 app 名写两遍：`{"app":"x","confirm":"x"}`；写错或漏写一律 400，什么都不改 |
 
 ## 十、开工先做这三件事
 
@@ -225,3 +226,5 @@ scripts/ap proxy POST /repos/<owner>/<repo>/issues '{"title":"…","labels":["la
 4. 听到「更新一下相应的文档」不要条件反射去改 `AGENTS.md` / `README.md`：那句话说的是 ① 和 ②。
 
 开工时 ① 已经在手边：`GET /about?owner=<owner>&repo=<repo>` 一次返回项目文件与最近 10 条事件。
+
+**回答的字段只有一套叫法**：任何一次拒绝都会给 `error`（发生了什么）、`why`（为什么）、`how`（接下来怎么做）和 `request_id`。“接下来怎么做”只叫 `how`——不要去找 `hint`、`see`、`meanwhile`，那些名字已经没有了。

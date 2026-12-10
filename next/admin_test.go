@@ -80,7 +80,7 @@ func TestRevokeStopsTheTokenForEveryCall(t *testing.T) {
 		t.Fatalf("before revoke: status = %d, want 404 (registered but unserved path)", status)
 	}
 	status, out := call(t, ops, http.MethodPost, "/admin/token/revoke", admin,
-		map[string]interface{}{"app": "personal-agent"})
+		map[string]interface{}{"app": "personal-agent", "confirm": "personal-agent"})
 	if status != http.StatusOK {
 		t.Fatalf("revoke: status = %d, want 200 (body %v)", status, out)
 	}

@@ -69,6 +69,8 @@ func (s *server) mainRoutes() http.Handler {
 			s.requireIdentity(s.handleRecall)(w, r)
 		case "/claim":
 			s.requireIdentity(s.handleClaim)(w, r)
+		case "/claim/release":
+			s.requireIdentity(s.handleClaimRelease)(w, r)
 		case "/read":
 			s.requireIdentity(s.handleRead)(w, r)
 		case "/commit":
@@ -161,7 +163,7 @@ func (s *server) handleUnknown(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error":      "not implemented in this build",
 			"why":        "this build covers layers 0-4; sessions were dropped by operator decision (identity ends at the app layer)",
-			"see":        "GET /about lists what exists today",
+			"how":        "GET /about lists what exists today",
 			"request_id": rid,
 		})
 	})(w, r)

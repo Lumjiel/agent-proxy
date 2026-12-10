@@ -16,7 +16,7 @@ func (s *server) handleUI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotImplemented, map[string]string{
 		"error":      "the operator console is not implemented in this build",
 		"why":        "layer 0 only ships identity; the console arrives with the web layer",
-		"meanwhile":  "use POST /admin/token/issue and POST /admin/token/revoke with the admin token",
+		"how":        "use POST /admin/token/issue and POST /admin/token/revoke with the admin token",
 		"request_id": rid,
 	})
 }
