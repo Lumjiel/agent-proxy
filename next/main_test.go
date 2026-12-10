@@ -123,22 +123,6 @@ func TestUnknownPathIs404ForRegisteredAnd403ForStranger(t *testing.T) {
 	}
 }
 
-func TestUIAnswers501ForRegisteredApp(t *testing.T) {
-	_, ts, ops, admin := newTestServer(t)
-	tok := issueApp(t, ops, admin, "personal-agent", "rw")
-
-	if status, _ := call(t, ops, http.MethodGet, "/ui/anything", tok, nil); status != http.StatusNotImplemented {
-		t.Errorf("/ui/* status = %d, want 501", status)
-	}
-	if status, _ := call(t, ops, http.MethodGet, "/ui/", "stranger", nil); status != http.StatusUnauthorized {
-		t.Errorf("stranger on /ui/: status = %d, want 401", status)
-	}
-	// The console is not on the main listener at all.
-	if status, _ := call(t, ts, http.MethodGet, "/ui/anything", tok, nil); status != http.StatusNotFound {
-		t.Errorf("main listener /ui/* status = %d, want 404", status)
-	}
-}
-
 func TestEveryResponseCarriesTheApiVersion(t *testing.T) {
 	_, ts, _, _ := newTestServer(t)
 	resp, err := ts.Client().Get(ts.URL + "/health")

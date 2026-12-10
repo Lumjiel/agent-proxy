@@ -38,6 +38,7 @@ type server struct {
 	adminHash string
 	sessions  *sessionStore
 	revoked   *revokedSet
+	console   *consoleStore
 }
 
 // mainRoutes serves the everyday surface. The dangerous endpoints are not
@@ -131,7 +132,9 @@ func (s *server) opsRoutes() http.Handler {
 		case r.URL.Path == "/admin/project/init":
 			s.requireCapability(capAdmin, s.handleProjectInit)(w, r)
 		case r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/"):
-			s.requireIdentity(s.handleUI)(w, r)
+			// The console carries its own admin-token session, so it does not
+			// go through requireIdentity: an APP token is not what opens it.
+			s.handleConsole(w, r)
 		default:
 			s.handleUnknown(w, r)
 		}
@@ -208,6 +211,7 @@ func newServer(cfg *config, adminHash string) (*server, error) {
 		adminHash: adminHash,
 		sessions:  newSessionStore(),
 		revoked:   newRevokedSet(),
+		console:   newConsoleStore(),
 	}, nil
 }
 

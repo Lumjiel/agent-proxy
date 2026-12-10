@@ -245,7 +245,7 @@ func aboutEndpoints() map[string]string {
 		"POST /admin/token/issue":    "admin only, ops listener: mint an APP token; the plaintext is returned exactly once",
 		"POST /admin/token/revoke":   "admin only, ops listener: drop an APP; its token stops working immediately. It cannot be undone, so the app name must be sent twice (\"confirm\")",
 		"POST /admin/project/init":   "admin only, ops listener: bring one GitHub repository under the collaboration rules in a single call — the standard label set, the roadmap issue, the shared project file. Create-if-missing everywhere, so calling it again changes nothing",
-		"/ui/*":                      "reserved for the operator console; returns 501 in this build",
+		"/ui/*":                      "the operator console, ops listener only: sign in with the admin token to mint and revoke APP tokens, drop session tickets, reload the tables and read the audit tail. It refuses to run over clear text unless UI_ALLOW_HTTP=1",
 	}
 }
 

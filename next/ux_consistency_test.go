@@ -134,7 +134,7 @@ func TestEveryRefusalSaysWhatToDoNextTheSameWay(t *testing.T) {
 	}
 	probes := []probe{
 		{"unknown path", true, http.MethodGet, "/nope", tok, nil, http.StatusNotFound},
-		{"ui not built", false, http.MethodGet, "/ui", tok, nil, http.StatusNotImplemented},
+		{"unknown path on the ops listener", false, http.MethodGet, "/nope", tok, nil, http.StatusNotFound},
 		{"claim lost", true, http.MethodPost, "/claim", other, map[string]interface{}{"issue": 3}, http.StatusConflict},
 		{"release by a stranger", true, http.MethodPost, "/claim/release", other, map[string]interface{}{"issue": 3}, http.StatusConflict},
 		{"release nothing", true, http.MethodPost, "/claim/release", tok, map[string]interface{}{"issue": 99}, http.StatusNotFound},

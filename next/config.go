@@ -35,6 +35,7 @@ type config struct {
 	SSHPath        string // ssh binary; empty = "ssh" on PATH (tests inject a fake)
 	MaxBody        int64
 	TrustXFF       bool // believe X-Forwarded-For (only when nginx sets it)
+	UIAllowHTTP    bool // serve the operator console over clear text (see handlers_console.go)
 
 	// ---- Layer 1 (ported from the previous binary) ----
 	GitHubToken string
@@ -153,6 +154,7 @@ func loadConfig() (*config, error) {
 		ListenAddr:     envOr("LISTEN_ADDR", defaultListen),
 		OpsListenAddr:  envOr("OPS_LISTEN_ADDR", defaultOpsListen),
 		TrustXFF:       envBool("TRUST_XFF", false),
+		UIAllowHTTP:    envBool("UI_ALLOW_HTTP", false),
 		DataDir:        dataDir,
 		RegistryFile:   envOr("REGISTRY_FILE", filepath.Join(dataDir, "apps.registry")),
 		AdminTokenFile: envOr("ADMIN_TOKEN_FILE", filepath.Join(dataDir, "admin.token")),
