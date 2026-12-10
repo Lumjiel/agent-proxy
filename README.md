@@ -95,28 +95,20 @@ git clone https://<代理token>@ap.lumjiel.top/git/gitee/<owner>/<repo>.git
 
 ## 代码结构
 
-零第三方依赖，按职责分文件（同 `package main`）。下面是**上一代**的分工，已归档到 `archive/old-generation` 分支（#85），只留作回滚参照；现行代码在 `next/`，见下一节。
+零第三方依赖。线上跑的是 `next/`（仓库里唯一的 Go 代码，44 个实现 + 27 个测试文件、149 个测试函数），根目录的 `clientassets.go` 只是为 `go:embed` 提供脚本字节；上一代代码已归档到 `archive/old-generation` 分支（#85），**要回滚参照去那里 checkout，不要搬回 main**。
 
-| 文件 | 职责 |
+按职责分文件（`next/` 内同为 `package main`）：
+
+| 职责 | 文件 |
 |---|---|
-| `main.go` | 入口、路由、中间件接线 |
-| `config.go` / `auth.go` | 配置与令牌、认证与响应辅助 |
-| `sources.go` | token → APP 身份反查（协作协议的来源登记，issue #30） |
-| `session.go` | 会话签发与校验：`POST /session`、`X-Agent-Session`（issue #53 P1） |
-| `state.go` | `/state` APP 级键值存储：私有/共享/归档、乐观锁（issue #53 P2） |
-| `upstream.go` / `commit.go` / `cache.go` | 上游读取、写路径与 sha 缓存 |
-| `handlers_git.go` | git 通道：smart-HTTP 字节流转发、认证头替换、Gitee 账户名解析 |
-| `handlers_content.go` / `handlers_batch.go` | `/read` `/commit` `/append` `/batch-read` |
-| `handlers_proxy.go` | `/proxy` 通用 REST 转发 |
-| `handlers_ops.go` | `/ops/logs/test/restart/deploy`：服务器运维（issue #31/#39） |
-| `handlers_about.go` / `handlers_meta.go` | `/about` 自描述手册（含 `you` 身份块）、`/health` `/manifest` |
-| `alerts.go` | 三类告警：推送、连续鉴权失败、上游凭据被拒 |
-| `idempotency.go` / `retry.go` / `proxymode.go` | 写幂等、幂等 GET 重试、每请求代理模式 |
-| `gitee.go` / `body.go` / `pushreport.go` | Gitee 特殊处理、请求体辅助、push 结果解析 |
+| 接线与配置 | `main.go`（双监听 + socket activation）、`config.go`、`clientassets.go`（根目录） |
+| 身份与信任 | `registry.go`（一 APP 一 Token）、`auth.go`、`sessions.go`、`handlers_auth.go`、`handlers_admin.go`、`revoked.go`、`stamp.go` |
+| 代码空间（由上一代移植） | `compat.go`（桥接层）、`handlers_git.go`、`handlers_content.go`、`handlers_batch.go`、`handlers_proxy.go`、`upstream.go`、`commit.go`、`cache.go` 等 |
+| 服务器空间 | `hosts.go`、`ops.go`（`/ops/exec`）、`ops_deploy.go`（配方驱动部署） |
+| 协作与记忆 | `state.go`、`handlers_state.go`、`handlers_claim.go`、`handlers_recall.go`、`events.go`、`handlers_events.go`、`handlers_project_init.go` |
+| 运维面 | `audit.go`、`ratelimit.go`、`alerts.go`、`handlers_about.go`、`handlers_guide.go`、`handlers_hook.go`、`handlers_client.go`、`handlers_ui.go`（501 预留） |
 
-测试文件覆盖：认证各种形式、只读令牌限制、git 端到端（真 git 对假源站）、协议溯源盖章、`/state` 乐观锁与归档、`/ops/exec` 角色与 argv 校验、安全审查（shallow push fail-closed 等）。
-
-**`next/` 包（线上现行的二进制，也是仓库里唯一的 Go 代码）**：上一代代码已归档到 `archive/old-generation` 分支（#85），不再构建部署。新架构 = 七层：`registry.go`（一 APP 一 Token 登记表）、`hosts.go`（机器/角色表）、`ops.go`（`/ops/exec`）、`state.go` / `handlers_recall.go` / `handlers_claim.go`（记忆与协作）、`stamp.go`（盖章）、`events.go`（客观事件流）、`compat.go`（旧第 1 层移植的桥接层：capability 桥接、审计映射、ghost session）、`main.go`（双监听接线 + socket activation）。旧代码只在归档分支上，不再构建部署。
+完整文件清单以目录为准（`ls next/`）；端点权威清单是 `GET /about`，不是本文。
 
 ## 快速开始
 
@@ -364,38 +356,11 @@ git 通道（开发机实测，公开仓库，2026-12-06；**服务器上的速�
 
 ## 配置参考
 
-见 [`.env.example`](.env.example)，全部环境变量：
+见 [`.env.example`](.env.example)——**那是配置的唯一真源**，逐项带注释。
 
-| 变量 | 说明 | 默认值 |
-|---|---|---|
-| `TOKEN_HASH_FILE` | 代理 token 哈希文件（推荐，支持热撤销） | — |
-| `PROXY_TOKEN_HASHES` | 逗号分隔的哈希（没有文件时用） | — |
-| `GITHUB_TOKEN` / `GITEE_TOKEN` | 平台真密钥 | — |
-| `GITHUB_API_BASE` / `GITEE_API_BASE` | API 地址 | 官方地址 |
-| `GITHUB_GIT_BASE` / `GITEE_GIT_BASE` | git 通道使用的 git 主机（协议在 web 主机上，不在 API 主机上） | `https://github.com` / `https://gitee.com` |
-| `GITEE_USERNAME` | Gitee git 鉴权用的用户名；不填则用令牌查一次账户名并缓存 | 自动查询 |
-| `LISTEN_ADDR` | 监听地址 | `:8080` |
-| `AUDIT_LOG` | 审计日志路径 | `./audit.log` |
-| `TOKEN_SOURCES_FILE` | APP 身份登记：`<sha256> <app> [device]`，未登记 token 不能建 issue/PR/会话 | `./token_sources.txt` |
-| `PROTECTED_BRANCHES` | 禁止经代理直接 push 的分支，逗号分隔；`off` 关闭 | `main` |
-| `OPS_HOSTS_FILE` | `/ops` 目标机表：`alias host port user` | `./ops_hosts.txt` |
-| `OPS_KEY_FILE` | ops SSH 私钥路径（0600；公钥在目标机 `authorized_keys` 带 `command=` 前缀） | `./ops_key` |
-| `OPS_TOKENS_FILE` | ops token 明文映射 `alias token`（0600；`/about` 仅对 ops scope 发放） | `./ops_tokens.txt` |
-| `SESSION_SECRET` | 会话标识（`POST /session`）的 HMAC 签名密钥。**必填：没设就拒绝启动**，避免服务看起来正常但每次调用都丢掉会话归属 | — |
-| `SESSION_TTL_HOURS` | 会话有效期（1–2160） | `24` |
-| `STATE_DIR` | `/state` 的落盘目录（`app/<app>/` 私有、`shared/` 共享、`.archive/` 归档）。**建议放在仓库之外**（如 `/var/lib/agent-proxy/state`），部署脚本不会清它 | `./state` |
-| `MAX_BODY_MB` | 文件类接口的请求体和单文件上限（超过返回 413，提示改用 git） | `10` |
-| `UPSTREAM_TIMEOUT_SEC` | 上游超时（git 通道不受它约束，pack 文件按需流式传输） | `30` |
-| `UPSTREAM_GITHUB_PROXY` | 仅 GitHub 走的 HTTP 代理（直连慢时实测 35 倍提速） | 直连 |
-| `TLS_HANDSHAKE_TIMEOUT_SEC` | TLS 握手超时（放宽后消除抖动 502） | `12` |
-| `UPSTREAM_RETRIES` / `UPSTREAM_RETRY_BACKOFF_MS` | 幂等 GET/HEAD 网络错误重试次数与退避 | `2` / `250` |
-| `BATCH_CONCURRENCY` | `/batch-read` 并发数（≤32） | `8` |
-| `ALERT_WEBHOOK_URL` | 告警 webhook 地址；不填则告警关闭 | — |
-| `ALERT_WEBHOOK_FORMAT` | `json` / `feishu` / `wecom` / `dingtalk` | `json` |
-| `ALERT_COOLDOWN_SEC` / `ALERT_AUTH_FAILURES` / `ALERT_AUTH_WINDOW_SEC` | 同类告警冷却秒数 / 鉴权失败告警阈值 / 统计窗口秒数 | `60` / `20` / `600` |
-| `TOKEN_HASH_FILE` 行格式 | ⚠️ 旧格式，仅旧二进制使用；新二进制用 `REGISTRY_FILE` | — |
+上一代变量（`TOKEN_HASH_FILE`、`TOKEN_SOURCES_FILE`、`SESSION_SECRET`、`OPS_TOKENS_FILE` 等）已随旧二进制下线，新系统**不读取**；要从旧配置迁移，看 `archive/old-generation` 分支。下面只列线上现行（`next`）的变量：
 
-**新二进制（`next`，线上现行）的环境变量**：
+线上现行（`next`）的环境变量：
 
 | 变量 | 说明 | 默认值 |
 |---|---|---|
@@ -408,7 +373,6 @@ git 通道（开发机实测，公开仓库，2026-12-06；**服务器上的速�
 | `STATE_DIR` | `/state`/`/recall` 落盘目录 | `$DATA_DIR/state` |
 | `TRUST_XFF` | 信任 X-Forwarded-For（nginx 设置时开） | false |
 | `AUTH_FAIL_MAX` / `AUTH_FAIL_WINDOW_SEC` | 出示凭据被拒的限速阈值/窗口 | 10 / 60 |
-| `SESSION_SECRET` | ⚠️ 已废弃（会话移除），新二进制不读取 | — |
 
 capability：`ro`（只读代码）/ `rw`（代码全链路 + 可 exec 覆盖到的机器）/ `ops` / `admin`（Token 管理）。roles 决定机器：APP roles 覆盖目标机 role 才能对其 `exec`。
 
